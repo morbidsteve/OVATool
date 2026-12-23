@@ -283,6 +283,21 @@ impl SparseVmdkReader {
     pub fn chunks(&self, chunk_size: usize) -> SparseChunkIterator {
         SparseChunkIterator::new(self, chunk_size)
     }
+
+    /// Returns an iterator over the grains of the virtual disk.
+    ///
+    /// Yields one full grain per iteration, in order. Unallocated grains
+    /// yield zero-filled buffers; a capacity that is not grain-aligned
+    /// yields a final zero-padded grain.
+    pub fn grains(&self) -> SparseGrainIterator<'_> {
+        let grain_size = self.grain_size_bytes();
+        let total_grains = (self.capacity_bytes + grain_size - 1) / grain_size;
+        SparseGrainIterator {
+            reader: self,
+            next_grain: 0,
+            total_grains,
+        }
+    }
 }
 
 /// Iterator over chunks of a sparse VMDK.
@@ -353,6 +368,36 @@ impl<'a> Iterator for SparseChunkIterator<'a> {
     }
 }
 
+/// Iterator over grains of a sparse VMDK.
+///
+/// Yields one full grain per iteration, in order. Unallocated grains yield
+/// zero-filled buffers.
+pub struct SparseGrainIterator<'a> {
+    reader: &'a SparseVmdkReader,
+    next_grain: u64,
+    total_grains: u64,
+}
+
+impl Iterator for SparseGrainIterator<'_> {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_grain >= self.total_grains {
+            return None;
+        }
+        let grain_index = self.next_grain;
+        self.next_grain += 1;
+        Some(self.reader.read_grain(grain_index))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = (self.total_grains - self.next_grain) as usize;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for SparseGrainIterator<'_> {}
+
 /// Check if a file is a sparse VMDK by reading its magic number.
 pub fn is_sparse_vmdk(path: &Path) -> Result<bool> {
     use std::io::Read;
@@ -409,5 +454,79 @@ mod tests {
         let header_bytes = vec![0u8; 512];
         let result = SparseHeader::from_bytes(&header_bytes);
         assert!(result.is_err());
+    }
+
+    /// Build a minimal uncompressed hosted-sparse VMDK image.
+    ///
+    /// Layout: header (sector 0), grain directory (sector 1), grain table
+    /// (sector 2), then grain data. Grains beyond `allocated_grains` have a
+    /// zero grain-table entry (unallocated).
+    fn build_sparse_vmdk(capacity_sectors: u64, allocated_grains: u64, fill: u8) -> Vec<u8> {
+        let grain_size_sectors = 128u64;
+        let grain_size_bytes = (grain_size_sectors * SECTOR_SIZE) as usize;
+        let data_start = 6u64;
+        let mut buf = vec![
+            0u8;
+            ((data_start + allocated_grains * grain_size_sectors) * SECTOR_SIZE)
+                as usize
+        ];
+
+        // Header
+        buf[0..4].copy_from_slice(&VMDK_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        buf[12..20].copy_from_slice(&capacity_sectors.to_le_bytes());
+        buf[20..28].copy_from_slice(&grain_size_sectors.to_le_bytes());
+        buf[44..48].copy_from_slice(&512u32.to_le_bytes());
+        buf[56..64].copy_from_slice(&1u64.to_le_bytes());
+
+        // Grain directory at sector 1 -> grain table at sector 2
+        buf[512..516].copy_from_slice(&2u32.to_le_bytes());
+
+        // Grain table: grain i lives at sector 6 + i * 128
+        for i in 0..allocated_grains as usize {
+            let off = 1024 + i * 4;
+            let sector = data_start + i as u64 * grain_size_sectors;
+            buf[off..off + 4].copy_from_slice(&(sector as u32).to_le_bytes());
+        }
+
+        // Grain data
+        for i in 0..allocated_grains as usize {
+            let start = (data_start + i as u64 * grain_size_sectors) as usize * 512;
+            for b in &mut buf[start..start + grain_size_bytes] {
+                *b = fill;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_grains_iterator_yields_allocated_grains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.vmdk");
+        std::fs::write(&path, build_sparse_vmdk(256, 2, 0xAA)).unwrap();
+
+        let reader = SparseVmdkReader::open(&path).unwrap();
+        let grains: Vec<Vec<u8>> = reader.grains().map(|g| g.unwrap()).collect();
+
+        assert_eq!(grains.len(), 2);
+        assert!(grains.iter().all(|g| g.len() == 64 * 1024));
+        assert!(grains.iter().all(|g| g.iter().all(|&b| b == 0xAA)));
+    }
+
+    #[test]
+    fn test_grains_iterator_pads_unaligned_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.vmdk");
+        std::fs::write(&path, build_sparse_vmdk(300, 2, 0xAA)).unwrap();
+
+        let reader = SparseVmdkReader::open(&path).unwrap();
+        let grains: Vec<Vec<u8>> = reader.grains().map(|g| g.unwrap()).collect();
+
+        // 300 sectors round up to 3 grains; the third is unallocated (zeros)
+        assert_eq!(grains.len(), 3);
+        assert!(grains[0].iter().all(|&b| b == 0xAA));
+        assert!(grains[1].iter().all(|&b| b == 0xAA));
+        assert!(grains[2].iter().all(|&b| b == 0));
     }
 }

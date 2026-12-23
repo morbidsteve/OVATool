@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use std::collections::BTreeMap;
-use std::io::{Seek, Write};
+use std::io::Write;
 
 /// VMDK magic number ("VMDK" as little-endian u32).
 pub const VMDK_MAGIC: u32 = 0x564D444B;
@@ -295,7 +295,7 @@ pub fn compress_grain(data: &[u8], level: u32) -> Result<Vec<u8>> {
 /// // Finish writing (writes grain tables, directory, footer)
 /// let _file = writer.finish().unwrap();
 /// ```
-pub struct StreamVmdkWriter<W: Write + Seek> {
+pub struct StreamVmdkWriter<W: Write> {
     writer: W,
     header: SparseExtentHeader,
     /// Current position in the file (in bytes).
@@ -306,7 +306,7 @@ pub struct StreamVmdkWriter<W: Write + Seek> {
     grain_size_bytes: u64,
 }
 
-impl<W: Write + Seek> StreamVmdkWriter<W> {
+impl<W: Write> StreamVmdkWriter<W> {
     /// Creates a new StreamVmdkWriter.
     ///
     /// # Arguments

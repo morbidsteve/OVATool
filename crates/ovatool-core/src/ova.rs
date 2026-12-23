@@ -24,7 +24,7 @@
 //! ```
 
 use sha2::{Digest, Sha256};
-use std::io::{self, Seek, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
@@ -305,7 +305,13 @@ impl<W: Write + Seek> OvaWriter<W> {
     /// # Returns
     ///
     /// A `StreamingFileWriter` that the caller writes to.
-    pub fn add_file_streaming(&mut self, name: &str, size: u64) -> Result<StreamingFileWriter<'_, W>> {
+    pub fn add_file_streaming(
+        &mut self,
+        name: &str,
+        size: u64,
+    ) -> Result<StreamingFileWriter<'_, W>> {
+        let header_start = self.current_position;
+
         // Write TAR header
         let header = create_tar_header(name, size);
         self.writer
@@ -316,7 +322,41 @@ impl<W: Write + Seek> OvaWriter<W> {
         Ok(StreamingFileWriter {
             ova_writer: self,
             filename: name.to_string(),
-            expected_size: size,
+            header_start,
+            expected_size: Some(size),
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        })
+    }
+
+    /// Begin adding a large file to the OVA archive without knowing its size.
+    ///
+    /// A placeholder TAR header with size 0 is written; `StreamingFileWriter::finish`
+    /// seeks back and patches the real size. Use for content generated while
+    /// streaming (e.g. a compressed VMDK) that must not be buffered in memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The filename within the archive
+    ///
+    /// # Returns
+    ///
+    /// A `StreamingFileWriter` that the caller writes to.
+    pub fn add_file_streaming_unsized(&mut self, name: &str) -> Result<StreamingFileWriter<'_, W>> {
+        let header_start = self.current_position;
+
+        // Write TAR header with a placeholder size
+        let header = create_tar_header(name, 0);
+        self.writer
+            .write_all(&header)
+            .map_err(|e| Error::ova(format!("failed to write TAR header: {}", e)))?;
+        self.current_position += 512;
+
+        Ok(StreamingFileWriter {
+            ova_writer: self,
+            filename: name.to_string(),
+            header_start,
+            expected_size: None,
             hasher: Sha256::new(),
             bytes_written: 0,
         })
@@ -382,7 +422,10 @@ impl<W: Write + Seek> OvaWriter<W> {
 pub struct StreamingFileWriter<'a, W: Write + Seek> {
     ova_writer: &'a mut OvaWriter<W>,
     filename: String,
-    expected_size: u64,
+    /// Offset of this entry's TAR header (for unsized size patching).
+    header_start: u64,
+    /// Expected byte count when known in advance; `None` patches on finish.
+    expected_size: Option<u64>,
     hasher: Sha256,
     bytes_written: u64,
 }
@@ -391,24 +434,51 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
     /// Finish writing the file.
     ///
     /// This pads the file to a 512-byte boundary and records
-    /// the hash for the manifest.
+    /// the hash for the manifest. For unsized files it also seeks
+    /// back and patches the size field in the TAR header.
     ///
     /// # Returns
     ///
+    /// The number of bytes written.
+    ///
+    /// # Errors
+    ///
     /// Error if the wrong number of bytes were written.
-    pub fn finish(self) -> Result<()> {
-        if self.bytes_written != self.expected_size {
-            return Err(Error::ova(format!(
-                "expected {} bytes but wrote {} bytes for file '{}'",
-                self.expected_size, self.bytes_written, self.filename
-            )));
+    pub fn finish(self) -> Result<u64> {
+        if let Some(expected) = self.expected_size {
+            if self.bytes_written != expected {
+                return Err(Error::ova(format!(
+                    "expected {} bytes but wrote {} bytes for file '{}'",
+                    expected, self.bytes_written, self.filename
+                )));
+            }
+        } else {
+            // Patch the placeholder size (offset 124: 11 octal digits + NUL)
+            let size_field_pos = self.header_start + 124;
+            self.ova_writer
+                .writer
+                .seek(SeekFrom::Start(size_field_pos))
+                .map_err(|e| {
+                    Error::ova(format!("failed to seek TAR header for patching: {}", e))
+                })?;
+            let mut size_field = format!("{:011o}", self.bytes_written).into_bytes();
+            size_field.push(0);
+            self.ova_writer
+                .writer
+                .write_all(&size_field)
+                .map_err(|e| Error::ova(format!("failed to patch TAR header size: {}", e)))?;
         }
 
         // Compute final hash
         let hash = hex_encode(&self.hasher.finalize());
 
-        // Update position
-        self.ova_writer.current_position += self.bytes_written;
+        // Restore position to the end of the file data
+        let end_pos = self.header_start + 512 + self.bytes_written;
+        self.ova_writer
+            .writer
+            .seek(SeekFrom::Start(end_pos))
+            .map_err(|e| Error::ova(format!("failed to seek after streaming file: {}", e)))?;
+        self.ova_writer.current_position = end_pos;
 
         // Pad to 512-byte boundary
         let padding_needed = (512 - (self.bytes_written as usize % 512)) % 512;
@@ -427,21 +497,20 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
             hash,
         });
 
-        Ok(())
+        Ok(self.bytes_written)
     }
 }
 
 impl<'a, W: Write + Seek> Write for StreamingFileWriter<'a, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // Check if this would exceed expected size
-        if self.bytes_written + buf.len() as u64 > self.expected_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "write would exceed expected size of {} bytes",
-                    self.expected_size
-                ),
-            ));
+        if let Some(expected) = self.expected_size {
+            if self.bytes_written + buf.len() as u64 > expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write would exceed expected size of {} bytes", expected),
+                ));
+            }
         }
 
         let n = self.ova_writer.writer.write(buf)?;
@@ -606,6 +675,39 @@ mod tests {
             let result = stream_writer.finish();
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn test_ova_streaming_unsized() {
+        let buffer = Cursor::new(Vec::new());
+        let mut ova_writer = OvaWriter::new(buffer).unwrap();
+
+        // Content whose length is not known up front and is not 512-aligned
+        let content = vec![0xABu8; 1000];
+        let written;
+        {
+            let mut stream_writer = ova_writer.add_file_streaming_unsized("blob.bin").unwrap();
+            stream_writer.write_all(&content).unwrap();
+            written = stream_writer.finish().unwrap();
+        }
+        assert_eq!(written, content.len() as u64);
+
+        let data = ova_writer.finish().unwrap().into_inner();
+
+        // Header size field patched to the real length (octal at offset 124)
+        let size_str = std::str::from_utf8(&data[124..135]).unwrap();
+        let size = u64::from_str_radix(size_str.trim_matches('\0').trim(), 8).unwrap();
+        assert_eq!(size, 1000);
+
+        // Content follows the header
+        assert_eq!(&data[512..1512], &content[..]);
+
+        // Manifest records the streamed hash; archive stays 512-aligned
+        let manifest_pos = find_file_in_tar(&data, "manifest.mf").unwrap();
+        let manifest = String::from_utf8_lossy(&data[manifest_pos + 512..]).to_string();
+        assert!(manifest.contains("SHA256(blob.bin)= "));
+        assert!(manifest.contains(&compute_sha256(&content)));
+        assert_eq!(data.len() % 512, 0);
     }
 
     #[test]

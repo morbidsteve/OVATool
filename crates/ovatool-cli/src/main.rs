@@ -1,5 +1,10 @@
 //! OVATool CLI - Export VMware VMs to OVA format.
 
+// Per-thread allocator pools: the export pipeline allocates a grain-sized
+// buffer per item across many worker threads.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

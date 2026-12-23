@@ -17,6 +17,7 @@ sha2 = "0.10"
 memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.17"
+mimalloc = "0.1"
 tempfile = "3"
 
 # Internal crates

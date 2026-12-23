@@ -275,15 +275,6 @@ impl SparseVmdkReader {
         Ok(decompressed)
     }
 
-    /// Creates an iterator that yields chunks of the virtual disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `chunk_size` - The size of each chunk in bytes.
-    pub fn chunks(&self, chunk_size: usize) -> SparseChunkIterator<'_> {
-        SparseChunkIterator::new(self, chunk_size)
-    }
-
     /// Returns an iterator over the grains of the virtual disk.
     ///
     /// Yields one full grain per iteration, in order. Unallocated grains
@@ -297,74 +288,6 @@ impl SparseVmdkReader {
             next_grain: 0,
             total_grains,
         }
-    }
-}
-
-/// Iterator over chunks of a sparse VMDK.
-pub struct SparseChunkIterator<'a> {
-    reader: &'a SparseVmdkReader,
-    chunk_size: usize,
-    current_offset: u64,
-}
-
-impl<'a> SparseChunkIterator<'a> {
-    fn new(reader: &'a SparseVmdkReader, chunk_size: usize) -> Self {
-        Self {
-            reader,
-            chunk_size,
-            current_offset: 0,
-        }
-    }
-
-    /// Returns the total number of chunks.
-    pub fn count_chunks(&self) -> usize {
-        if self.reader.capacity_bytes == 0 {
-            return 0;
-        }
-        let full_chunks = self.reader.capacity_bytes / self.chunk_size as u64;
-        let remainder = self.reader.capacity_bytes % self.chunk_size as u64;
-        (full_chunks + if remainder > 0 { 1 } else { 0 }) as usize
-    }
-}
-
-impl<'a> Iterator for SparseChunkIterator<'a> {
-    type Item = Result<Vec<u8>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current_offset >= self.reader.capacity_bytes {
-            return None;
-        }
-
-        let remaining = self.reader.capacity_bytes - self.current_offset;
-        let chunk_len = std::cmp::min(remaining, self.chunk_size as u64) as usize;
-
-        // Build chunk by reading grains
-        let mut chunk_data = Vec::with_capacity(chunk_len);
-        let grain_size_bytes = self.reader.grain_size_bytes();
-
-        let mut bytes_read = 0u64;
-        while bytes_read < chunk_len as u64 {
-            let current_pos = self.current_offset + bytes_read;
-            let grain_index = current_pos / grain_size_bytes;
-            let offset_in_grain = (current_pos % grain_size_bytes) as usize;
-
-            // Read grain
-            let grain_data = match self.reader.read_grain(grain_index) {
-                Ok(data) => data,
-                Err(e) => return Some(Err(e)),
-            };
-
-            // Calculate how much to take from this grain
-            let bytes_needed = chunk_len as u64 - bytes_read;
-            let bytes_available = grain_size_bytes - offset_in_grain as u64;
-            let bytes_to_take = std::cmp::min(bytes_needed, bytes_available) as usize;
-
-            chunk_data.extend_from_slice(&grain_data[offset_in_grain..offset_in_grain + bytes_to_take]);
-            bytes_read += bytes_to_take as u64;
-        }
-
-        self.current_offset += chunk_len as u64;
-        Some(Ok(chunk_data))
     }
 }
 

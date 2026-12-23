@@ -4,6 +4,25 @@ use ovatool_core::pipeline::{
     CompressionLevel, Pipeline, PipelineConfig, PipelineProgress, ProgressTracker,
 };
 
+/// Runs `processor` over `chunks` through the streaming pipeline and
+/// collects the ordered results.
+fn collect_results<P, T>(
+    pipeline: &Pipeline,
+    chunks: Vec<Vec<u8>>,
+    processor: P,
+) -> ovatool_core::Result<Vec<T>>
+where
+    P: Fn(usize, Vec<u8>) -> Result<T, ovatool_core::Error> + Send + Sync,
+    T: Send,
+{
+    let mut results = Vec::new();
+    pipeline.stream_chunks(chunks.into_iter().map(Ok), processor, |_idx, value| {
+        results.push(value);
+        Ok(())
+    })?;
+    Ok(results)
+}
+
 #[test]
 fn test_pipeline_processes_chunks() {
     // Process 4 chunks, verify all processed and count matches
@@ -15,13 +34,12 @@ fn test_pipeline_processes_chunks() {
         vec![13, 14, 15, 16],
     ];
 
-    let results: Vec<u32> = pipeline
-        .process(chunks, |_idx, data| {
-            // Sum all bytes in the chunk
-            let sum: u32 = data.iter().map(|&b| b as u32).sum();
-            Ok(sum)
-        })
-        .expect("Processing should succeed");
+    let results: Vec<u32> = collect_results(&pipeline, chunks, |_idx, data| {
+        // Sum all bytes in the chunk
+        let sum: u32 = data.iter().map(|&b| b as u32).sum();
+        Ok(sum)
+    })
+    .expect("Processing should succeed");
 
     // Verify all chunks were processed
     assert_eq!(results.len(), 4, "Should have 4 results");
@@ -47,17 +65,16 @@ fn test_pipeline_preserves_order() {
         })
         .collect();
 
-    let results: Vec<u8> = pipeline
-        .process(chunks, |idx, data| {
-            // Verify the chunk data matches the expected index
-            assert_eq!(
-                data[0], idx as u8,
-                "Chunk data should match its original index"
-            );
-            // Return the index marker from the data
-            Ok(data[0])
-        })
-        .expect("Processing should succeed");
+    let results: Vec<u8> = collect_results(&pipeline, chunks, |idx, data| {
+        // Verify the chunk data matches the expected index
+        assert_eq!(
+            data[0], idx as u8,
+            "Chunk data should match its original index"
+        );
+        // Return the index marker from the data
+        Ok(data[0])
+    })
+    .expect("Processing should succeed");
 
     // Verify all 10 chunks were processed
     assert_eq!(results.len(), 10, "Should have 10 results");
@@ -102,18 +119,24 @@ fn test_progress_tracking_integration() {
         vec![0; 100],
     ];
 
-    let _results: Vec<usize> = pipeline
-        .process_with_progress(
-            chunks,
+    let mut count = 0usize;
+    pipeline
+        .stream_chunks(
+            chunks.into_iter().map(Ok),
             |_idx, data| {
                 // Simulate compression: output is half the input size
-                let compressed_size = data.len() / 2;
-                Ok((data.len(), compressed_size as u64))
+                let compressed_size = (data.len() / 2) as u64;
+                Ok((data.len() as u64, compressed_size))
             },
-            &tracker,
+            |_idx, (input_len, output_len)| {
+                tracker.update(input_len, output_len);
+                count += 1;
+                Ok(())
+            },
         )
         .expect("Processing should succeed");
 
+    assert_eq!(count, 5);
     assert!(tracker.is_complete());
 
     let progress = tracker.snapshot();
@@ -160,8 +183,7 @@ fn test_parallel_processing_with_multiple_threads() {
     // Create 100 chunks to ensure parallel processing
     let chunks: Vec<Vec<u8>> = (0..100).map(|i| vec![i as u8; 10]).collect();
 
-    let results: Vec<u8> = pipeline
-        .process(chunks, |_idx, data| Ok(data[0]))
+    let results: Vec<u8> = collect_results(&pipeline, chunks, |_idx, data| Ok(data[0]))
         .expect("Processing should succeed");
 
     assert_eq!(results.len(), 100);
@@ -177,8 +199,7 @@ fn test_empty_chunks() {
     let pipeline = Pipeline::default();
     let chunks: Vec<Vec<u8>> = vec![];
 
-    let results: Vec<u8> = pipeline
-        .process(chunks, |_idx, _data| Ok(0u8))
+    let results: Vec<u8> = collect_results(&pipeline, chunks, |_idx, _data| Ok(0u8))
         .expect("Empty processing should succeed");
 
     assert!(results.is_empty());
@@ -189,7 +210,7 @@ fn test_error_handling() {
     let pipeline = Pipeline::default();
     let chunks: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![3]];
 
-    let result: ovatool_core::Result<Vec<u8>> = pipeline.process(chunks, |idx, _data| {
+    let result: ovatool_core::Result<Vec<u8>> = collect_results(&pipeline, chunks, |idx, _data| {
         if idx == 1 {
             Err(ovatool_core::Error::pipeline("intentional test error"))
         } else {
@@ -240,11 +261,11 @@ fn test_stream_chunks_bounds_in_flight_chunks() {
     let config = PipelineConfig::new(1024, CompressionLevel::Balanced, workers);
     let pipeline = Pipeline::new(config);
 
-    // The pipeline holds at most: the bounded work queue (workers + 2), one
-    // chunk per worker being processed, one chunk mid-send by the producer,
-    // plus results awaiting the sink at the same cap.
+    // Everything in flight is capped by the bounded work queue (workers + 2)
+    // and the bounded result queue (workers + 2), each plus items held by
+    // workers, mid-send by the producer, and the sink's reorder buffer.
     let window = workers + 2;
-    let max_allowed = 2 * window + 2 * workers + 3;
+    let max_allowed = 3 * window + 3 * workers + 4;
 
     let total = 4000usize;
     let pulled = Arc::new(AtomicUsize::new(0));

@@ -4,16 +4,15 @@
 //! (monolithicSparse, twoGbMaxExtentSparse) and extracting the virtual disk data.
 
 use crate::error::{Error, Result};
-use memmap2::Mmap;
 use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 use super::stream::{SECTOR_SIZE, VMDK_MAGIC};
+use super::READ_BUFFER_SIZE;
 
 /// Flags in sparse VMDK header.
-const FLAG_VALID_NEWLINE: u32 = 1 << 0;
-const FLAG_REDUNDANT_GRAIN_TABLE: u32 = 1 << 1;
 const FLAG_COMPRESSED: u32 = 1 << 16;
 const FLAG_MARKERS: u32 = 1 << 17;
 
@@ -22,8 +21,10 @@ const FLAG_MARKERS: u32 = 1 << 17;
 /// This reader handles hosted sparse VMDKs (monolithicSparse, twoGbMaxExtentSparse)
 /// which store data in grain tables with optional compression.
 pub struct SparseVmdkReader {
-    /// Memory-mapped file data.
-    mmap: Arc<Mmap>,
+    /// Buffered file handle, seeked per grain table entry and grain read.
+    file: Mutex<BufReader<File>>,
+    /// Total file length in bytes (bounds for table and grain reads).
+    length: u64,
     /// Parsed header.
     header: SparseHeader,
     /// Grain directory entries (offsets to grain tables in sectors).
@@ -39,8 +40,6 @@ struct SparseHeader {
     flags: u32,
     capacity: u64,
     grain_size: u64,
-    descriptor_offset: u64,
-    descriptor_size: u64,
     num_gtes_per_gt: u32,
     gd_offset: u64,
 }
@@ -68,12 +67,7 @@ impl SparseHeader {
         let grain_size = u64::from_le_bytes([
             data[20], data[21], data[22], data[23], data[24], data[25], data[26], data[27],
         ]);
-        let descriptor_offset = u64::from_le_bytes([
-            data[28], data[29], data[30], data[31], data[32], data[33], data[34], data[35],
-        ]);
-        let descriptor_size = u64::from_le_bytes([
-            data[36], data[37], data[38], data[39], data[40], data[41], data[42], data[43],
-        ]);
+        // Offsets 28-43: descriptorOffset and descriptorSize, unused for grain access
         let num_gtes_per_gt = u32::from_le_bytes([data[44], data[45], data[46], data[47]]);
         // Skip rgdOffset at 48-55
         let gd_offset = u64::from_le_bytes([
@@ -85,8 +79,6 @@ impl SparseHeader {
             flags,
             capacity,
             grain_size,
-            descriptor_offset,
-            descriptor_size,
             num_gtes_per_gt,
             gd_offset,
         })
@@ -104,8 +96,8 @@ impl SparseHeader {
 
     /// Calculate the number of grain directory entries.
     fn num_gd_entries(&self) -> u64 {
-        let grains_total = (self.capacity + self.grain_size - 1) / self.grain_size;
-        (grains_total + self.num_gtes_per_gt as u64 - 1) / self.num_gtes_per_gt as u64
+        let grains_total = self.capacity.div_ceil(self.grain_size);
+        grains_total.div_ceil(self.num_gtes_per_gt as u64)
     }
 }
 
@@ -121,10 +113,14 @@ impl SparseVmdkReader {
     /// A `Result` containing the `SparseVmdkReader` on success.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::io(e, path))?;
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| Error::io(e, path))? };
+        let length = file.metadata().map_err(|e| Error::io(e, path))?.len();
+        let mut file = BufReader::with_capacity(READ_BUFFER_SIZE, file);
 
         // Parse header
-        let header = SparseHeader::from_bytes(&mmap)?;
+        let mut header_bytes = vec![0u8; SECTOR_SIZE as usize];
+        file.read_exact(&mut header_bytes)
+            .map_err(|e| Error::io(e, path))?;
+        let header = SparseHeader::from_bytes(&header_bytes)?;
 
         // Validate version
         if header.version > 3 {
@@ -146,26 +142,26 @@ impl SparseVmdkReader {
         let gd_offset_bytes = header.gd_offset * SECTOR_SIZE;
         let num_gd_entries = header.num_gd_entries() as usize;
 
-        if gd_offset_bytes as usize + num_gd_entries * 4 > mmap.len() {
+        if gd_offset_bytes + num_gd_entries as u64 * 4 > length {
             return Err(Error::vmdk("Grain directory extends beyond file"));
         }
 
+        file.seek(SeekFrom::Start(gd_offset_bytes))
+            .map_err(|e| Error::io(e, path))?;
+        let mut gd_bytes = vec![0u8; num_gd_entries * 4];
+        file.read_exact(&mut gd_bytes)
+            .map_err(|e| Error::io(e, path))?;
         let mut grain_directory = Vec::with_capacity(num_gd_entries);
         for i in 0..num_gd_entries {
-            let offset = gd_offset_bytes as usize + i * 4;
-            let entry = u32::from_le_bytes([
-                mmap[offset],
-                mmap[offset + 1],
-                mmap[offset + 2],
-                mmap[offset + 3],
-            ]);
-            grain_directory.push(entry);
+            let b = &gd_bytes[i * 4..i * 4 + 4];
+            grain_directory.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         }
 
         let capacity_bytes = header.capacity * SECTOR_SIZE;
 
         Ok(Self {
-            mmap: Arc::new(mmap),
+            file: Mutex::new(file),
+            length,
             header,
             grain_directory,
             capacity_bytes,
@@ -207,18 +203,23 @@ impl SparseVmdkReader {
 
         // Read grain table entry
         let gt_offset_bytes = gt_offset_sectors as u64 * SECTOR_SIZE;
-        let gte_offset = gt_offset_bytes as usize + gte_index as usize * 4;
+        let gte_offset = gt_offset_bytes + gte_index * 4;
 
-        if gte_offset + 4 > self.mmap.len() {
+        if gte_offset + 4 > self.length {
             return Err(Error::vmdk("Grain table entry extends beyond file"));
         }
 
-        let grain_offset_sectors = u32::from_le_bytes([
-            self.mmap[gte_offset],
-            self.mmap[gte_offset + 1],
-            self.mmap[gte_offset + 2],
-            self.mmap[gte_offset + 3],
-        ]);
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| Error::vmdk("grain reader lock poisoned"))?;
+
+        file.seek(SeekFrom::Start(gte_offset))
+            .map_err(|e| Error::vmdk(format!("Failed to seek grain table entry: {}", e)))?;
+        let mut gte_bytes = [0u8; 4];
+        file.read_exact(&mut gte_bytes)
+            .map_err(|e| Error::vmdk(format!("Failed to read grain table entry: {}", e)))?;
+        let grain_offset_sectors = u32::from_le_bytes(gte_bytes);
 
         if grain_offset_sectors == 0 {
             // Grain not allocated - return zeros
@@ -230,43 +231,55 @@ impl SparseVmdkReader {
 
         if self.header.is_compressed() {
             // Compressed grain - need to decompress
-            self.read_compressed_grain(grain_offset_bytes as usize, grain_size_bytes)
+            self.read_compressed_grain(&mut file, grain_offset_bytes, grain_size_bytes)
         } else {
             // Uncompressed grain - direct read
-            let end = grain_offset_bytes as usize + grain_size_bytes;
-            if end > self.mmap.len() {
+            let end = grain_offset_bytes + grain_size_bytes as u64;
+            if end > self.length {
                 return Err(Error::vmdk("Grain extends beyond file"));
             }
-            Ok(self.mmap[grain_offset_bytes as usize..end].to_vec())
+            file.seek(SeekFrom::Start(grain_offset_bytes))
+                .map_err(|e| Error::vmdk(format!("Failed to seek grain: {}", e)))?;
+            let mut grain = vec![0u8; grain_size_bytes];
+            file.read_exact(&mut grain)
+                .map_err(|e| Error::vmdk(format!("Failed to read grain: {}", e)))?;
+            Ok(grain)
         }
     }
 
     /// Reads and decompresses a compressed grain.
-    fn read_compressed_grain(&self, offset: usize, uncompressed_size: usize) -> Result<Vec<u8>> {
+    fn read_compressed_grain(
+        &self,
+        file: &mut BufReader<File>,
+        offset: u64,
+        uncompressed_size: usize,
+    ) -> Result<Vec<u8>> {
         // Compressed grains have a 12-byte header: LBA (8 bytes) + size (4 bytes)
-        if offset + 12 > self.mmap.len() {
+        if offset + 12 > self.length {
             return Err(Error::vmdk("Compressed grain header extends beyond file"));
         }
 
-        let compressed_size = u32::from_le_bytes([
-            self.mmap[offset + 8],
-            self.mmap[offset + 9],
-            self.mmap[offset + 10],
-            self.mmap[offset + 11],
-        ]) as usize;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| Error::vmdk(format!("Failed to seek grain marker: {}", e)))?;
+        let mut marker = [0u8; 12];
+        file.read_exact(&mut marker)
+            .map_err(|e| Error::vmdk(format!("Failed to read grain marker: {}", e)))?;
+        let compressed_size =
+            u32::from_le_bytes([marker[8], marker[9], marker[10], marker[11]]) as usize;
 
         let data_offset = offset + 12;
-        if data_offset + compressed_size > self.mmap.len() {
+        if data_offset + compressed_size as u64 > self.length {
             return Err(Error::vmdk("Compressed grain data extends beyond file"));
         }
 
-        let compressed_data = &self.mmap[data_offset..data_offset + compressed_size];
+        let mut compressed_data = vec![0u8; compressed_size];
+        file.read_exact(&mut compressed_data)
+            .map_err(|e| Error::vmdk(format!("Failed to read grain data: {}", e)))?;
 
         // Decompress using DEFLATE
         use flate2::read::DeflateDecoder;
-        use std::io::Read;
 
-        let mut decoder = DeflateDecoder::new(compressed_data);
+        let mut decoder = DeflateDecoder::new(&compressed_data[..]);
         let mut decompressed = vec![0u8; uncompressed_size];
         decoder
             .read_exact(&mut decompressed)
@@ -275,83 +288,51 @@ impl SparseVmdkReader {
         Ok(decompressed)
     }
 
-    /// Creates an iterator that yields chunks of the virtual disk.
+    /// Returns an iterator over the grains of the virtual disk.
     ///
-    /// # Arguments
-    ///
-    /// * `chunk_size` - The size of each chunk in bytes.
-    pub fn chunks(&self, chunk_size: usize) -> SparseChunkIterator {
-        SparseChunkIterator::new(self, chunk_size)
+    /// Yields one full grain per iteration, in order. Unallocated grains
+    /// yield zero-filled buffers; a capacity that is not grain-aligned
+    /// yields a final zero-padded grain.
+    pub fn grains(&self) -> SparseGrainIterator<'_> {
+        let grain_size = self.grain_size_bytes();
+        let total_grains = self.capacity_bytes.div_ceil(grain_size);
+        SparseGrainIterator {
+            reader: self,
+            next_grain: 0,
+            total_grains,
+        }
     }
 }
 
-/// Iterator over chunks of a sparse VMDK.
-pub struct SparseChunkIterator<'a> {
+/// Iterator over grains of a sparse VMDK.
+///
+/// Yields one full grain per iteration, in order. Unallocated grains yield
+/// zero-filled buffers.
+pub struct SparseGrainIterator<'a> {
     reader: &'a SparseVmdkReader,
-    chunk_size: usize,
-    current_offset: u64,
+    next_grain: u64,
+    total_grains: u64,
 }
 
-impl<'a> SparseChunkIterator<'a> {
-    fn new(reader: &'a SparseVmdkReader, chunk_size: usize) -> Self {
-        Self {
-            reader,
-            chunk_size,
-            current_offset: 0,
-        }
-    }
-
-    /// Returns the total number of chunks.
-    pub fn count_chunks(&self) -> usize {
-        if self.reader.capacity_bytes == 0 {
-            return 0;
-        }
-        let full_chunks = self.reader.capacity_bytes / self.chunk_size as u64;
-        let remainder = self.reader.capacity_bytes % self.chunk_size as u64;
-        (full_chunks + if remainder > 0 { 1 } else { 0 }) as usize
-    }
-}
-
-impl<'a> Iterator for SparseChunkIterator<'a> {
+impl Iterator for SparseGrainIterator<'_> {
     type Item = Result<Vec<u8>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current_offset >= self.reader.capacity_bytes {
+        if self.next_grain >= self.total_grains {
             return None;
         }
+        let grain_index = self.next_grain;
+        self.next_grain += 1;
+        Some(self.reader.read_grain(grain_index))
+    }
 
-        let remaining = self.reader.capacity_bytes - self.current_offset;
-        let chunk_len = std::cmp::min(remaining, self.chunk_size as u64) as usize;
-
-        // Build chunk by reading grains
-        let mut chunk_data = Vec::with_capacity(chunk_len);
-        let grain_size_bytes = self.reader.grain_size_bytes();
-
-        let mut bytes_read = 0u64;
-        while bytes_read < chunk_len as u64 {
-            let current_pos = self.current_offset + bytes_read;
-            let grain_index = current_pos / grain_size_bytes;
-            let offset_in_grain = (current_pos % grain_size_bytes) as usize;
-
-            // Read grain
-            let grain_data = match self.reader.read_grain(grain_index) {
-                Ok(data) => data,
-                Err(e) => return Some(Err(e)),
-            };
-
-            // Calculate how much to take from this grain
-            let bytes_needed = chunk_len as u64 - bytes_read;
-            let bytes_available = grain_size_bytes - offset_in_grain as u64;
-            let bytes_to_take = std::cmp::min(bytes_needed, bytes_available) as usize;
-
-            chunk_data.extend_from_slice(&grain_data[offset_in_grain..offset_in_grain + bytes_to_take]);
-            bytes_read += bytes_to_take as u64;
-        }
-
-        self.current_offset += chunk_len as u64;
-        Some(Ok(chunk_data))
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = (self.total_grains - self.next_grain) as usize;
+        (remaining, Some(remaining))
     }
 }
+
+impl ExactSizeIterator for SparseGrainIterator<'_> {}
 
 /// Check if a file is a sparse VMDK by reading its magic number.
 pub fn is_sparse_vmdk(path: &Path) -> Result<bool> {
@@ -409,5 +390,119 @@ mod tests {
         let header_bytes = vec![0u8; 512];
         let result = SparseHeader::from_bytes(&header_bytes);
         assert!(result.is_err());
+    }
+
+    /// Build a minimal uncompressed hosted-sparse VMDK image.
+    ///
+    /// Layout: header (sector 0), grain directory (sector 1), grain table
+    /// (sector 2), then grain data. Grains beyond `allocated_grains` have a
+    /// zero grain-table entry (unallocated).
+    fn build_sparse_vmdk(capacity_sectors: u64, allocated_grains: u64, fill: u8) -> Vec<u8> {
+        let grain_size_sectors = 128u64;
+        let grain_size_bytes = (grain_size_sectors * SECTOR_SIZE) as usize;
+        let data_start = 6u64;
+        let mut buf = vec![
+            0u8;
+            ((data_start + allocated_grains * grain_size_sectors) * SECTOR_SIZE)
+                as usize
+        ];
+
+        // Header
+        buf[0..4].copy_from_slice(&VMDK_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        buf[12..20].copy_from_slice(&capacity_sectors.to_le_bytes());
+        buf[20..28].copy_from_slice(&grain_size_sectors.to_le_bytes());
+        buf[44..48].copy_from_slice(&512u32.to_le_bytes());
+        buf[56..64].copy_from_slice(&1u64.to_le_bytes());
+
+        // Grain directory at sector 1 -> grain table at sector 2
+        buf[512..516].copy_from_slice(&2u32.to_le_bytes());
+
+        // Grain table: grain i lives at sector 6 + i * 128
+        for i in 0..allocated_grains as usize {
+            let off = 1024 + i * 4;
+            let sector = data_start + i as u64 * grain_size_sectors;
+            buf[off..off + 4].copy_from_slice(&(sector as u32).to_le_bytes());
+        }
+
+        // Grain data
+        for i in 0..allocated_grains as usize {
+            let start = (data_start + i as u64 * grain_size_sectors) as usize * 512;
+            for b in &mut buf[start..start + grain_size_bytes] {
+                *b = fill;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_grains_iterator_yields_allocated_grains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.vmdk");
+        std::fs::write(&path, build_sparse_vmdk(256, 2, 0xAA)).unwrap();
+
+        let reader = SparseVmdkReader::open(&path).unwrap();
+        let grains: Vec<Vec<u8>> = reader.grains().map(|g| g.unwrap()).collect();
+
+        assert_eq!(grains.len(), 2);
+        assert!(grains.iter().all(|g| g.len() == 64 * 1024));
+        assert!(grains.iter().all(|g| g.iter().all(|&b| b == 0xAA)));
+    }
+
+    #[test]
+    fn test_grains_iterator_pads_unaligned_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.vmdk");
+        std::fs::write(&path, build_sparse_vmdk(300, 2, 0xAA)).unwrap();
+
+        let reader = SparseVmdkReader::open(&path).unwrap();
+        let grains: Vec<Vec<u8>> = reader.grains().map(|g| g.unwrap()).collect();
+
+        // 300 sectors round up to 3 grains; the third is unallocated (zeros)
+        assert_eq!(grains.len(), 3);
+        assert!(grains[0].iter().all(|&b| b == 0xAA));
+        assert!(grains[1].iter().all(|&b| b == 0xAA));
+        assert!(grains[2].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_grains_iterator_reads_compressed_grains() {
+        use crate::vmdk::stream::compress_grain;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.vmdk");
+        let grain_size_bytes = 64 * 1024;
+        let pattern = vec![0x5Au8; grain_size_bytes];
+        let compressed = compress_grain(&pattern, 6).unwrap();
+
+        // Compressed hosted-sparse VMDK: grain 0 stored as a 12-byte grain
+        // marker followed by the deflate stream, grain 1 unallocated.
+        let data_start = 6u64;
+        let mut buf = vec![0u8; ((data_start + 128) * 512) as usize];
+        buf[0..4].copy_from_slice(&VMDK_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        buf[12..20].copy_from_slice(&256u64.to_le_bytes());
+        buf[20..28].copy_from_slice(&128u64.to_le_bytes());
+        buf[44..48].copy_from_slice(&512u32.to_le_bytes());
+        buf[56..64].copy_from_slice(&1u64.to_le_bytes());
+        buf[512..516].copy_from_slice(&2u32.to_le_bytes());
+        buf[1024..1028].copy_from_slice(&6u32.to_le_bytes());
+
+        let marker_off = (data_start * 512) as usize;
+        buf[marker_off..marker_off + 8].copy_from_slice(&0u64.to_le_bytes());
+        buf[marker_off + 8..marker_off + 12]
+            .copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        buf[marker_off + 12..marker_off + 12 + compressed.len()].copy_from_slice(&compressed);
+
+        std::fs::write(&path, &buf).unwrap();
+
+        let reader = SparseVmdkReader::open(&path).unwrap();
+        let grains: Vec<Vec<u8>> = reader.grains().map(|g| g.unwrap()).collect();
+
+        assert_eq!(grains.len(), 2);
+        assert!(grains[0].iter().all(|&b| b == 0x5A));
+        assert!(grains[1].iter().all(|&b| b == 0));
     }
 }

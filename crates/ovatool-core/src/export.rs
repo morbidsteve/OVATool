@@ -19,8 +19,8 @@
 //! ```
 
 use std::fs::{self, File};
-use std::io::Cursor;
-use std::path::Path;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::ova::OvaWriter;
@@ -28,19 +28,19 @@ use crate::ovf::{DiskInfo, OvfBuilder};
 use crate::pipeline::{CompressionLevel, Pipeline, PipelineConfig};
 use crate::vmdk::{
     compress_grain, is_sparse_vmdk, parse_descriptor, Extent, ExtentType, SparseVmdkReader,
-    StreamVmdkWriter, VmdkReader,
+    StreamVmdkWriter, DEFAULT_GRAIN_SIZE, READ_BUFFER_SIZE, SECTOR_SIZE,
 };
 use crate::vmx::{parse_vmx, VmxConfig};
 
-/// Default chunk size for processing (64 MB).
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+/// Default batch size for processing (16 MB).
+pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Options for the export process.
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     /// Compression level for VMDK output.
     pub compression: CompressionLevel,
-    /// Size of chunks to process (default 64 MB).
+    /// Size of chunks to process (default 16 MB).
     pub chunk_size: usize,
     /// Number of threads to use (0 = auto).
     pub num_threads: usize,
@@ -212,8 +212,8 @@ pub fn get_vm_info(vmx_path: &Path) -> Result<VmInfo> {
                 (sparse_reader.capacity(), "monolithicSparse".to_string())
             } else {
                 // Text descriptor
-                let content = fs::read_to_string(&vmdk_path)
-                    .map_err(|e| Error::io(e, &vmdk_path))?;
+                let content =
+                    fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
                 let descriptor = parse_descriptor(&content)?;
                 (descriptor.disk_size_bytes(), descriptor.create_type.clone())
             }
@@ -222,8 +222,7 @@ pub fn get_vm_info(vmx_path: &Path) -> Result<VmInfo> {
             let flat_name = disk_config.file_name.replace(".vmdk", "-flat.vmdk");
             let flat_path = vmx_dir.join(&flat_name);
             if flat_path.exists() {
-                let metadata = fs::metadata(&flat_path)
-                    .map_err(|e| Error::io(e, &flat_path))?;
+                let metadata = fs::metadata(&flat_path).map_err(|e| Error::io(e, &flat_path))?;
                 (metadata.len(), "monolithicFlat".to_string())
             } else {
                 (0, "unknown".to_string())
@@ -314,22 +313,17 @@ pub fn export_vm(
     report_progress(progress.clone());
 
     // Create the pipeline for parallel compression
-    let pipeline_config = PipelineConfig::new(
-        options.chunk_size,
-        options.compression,
-        options.num_threads,
-    );
+    let pipeline_config =
+        PipelineConfig::new(options.chunk_size, options.compression, options.num_threads);
     let pipeline = Pipeline::new(pipeline_config);
     let compression_level = pipeline.compression_level();
 
     // Create output file and OVA writer
-    let output_file = File::create(output_path)
-        .map_err(|e| Error::io(e, output_path))?;
+    let output_file = File::create(output_path).map_err(|e| Error::io(e, output_path))?;
     let mut ova_writer = OvaWriter::new(output_file)?;
 
-    // Process each disk
+    // Process each disk, streaming grains into the OVA as they compress
     let mut disk_infos: Vec<DiskInfo> = Vec::new();
-    let mut vmdk_buffers: Vec<(String, Vec<u8>, u64)> = Vec::new(); // (filename, compressed data, capacity)
 
     for (disk_index, disk_config) in config.disks.iter().enumerate() {
         progress.phase = ExportPhase::Compressing;
@@ -357,8 +351,8 @@ pub fn export_vm(
             DiskType::MonolithicSparse(vmdk_path.clone(), capacity)
         } else {
             // Text descriptor - parse it to find the data file(s)
-            let descriptor_content = fs::read_to_string(&vmdk_path)
-                .map_err(|e| Error::io(e, &vmdk_path))?;
+            let descriptor_content =
+                fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
             let descriptor = parse_descriptor(&descriptor_content)?;
             let capacity = descriptor.disk_size_bytes();
 
@@ -389,68 +383,69 @@ pub fn export_vm(
             }
         };
 
-        // Read and compress the disk data based on disk type
-        let (compressed_vmdk, capacity_bytes) = match disk_type {
-            DiskType::MonolithicSparse(path, capacity) => {
-                let vmdk = process_sparse_disk(
-                    &path,
-                    capacity,
-                    &pipeline,
-                    compression_level,
-                    options.chunk_size,
-                    &mut progress,
-                    &progress_callback,
-                )?;
-                (vmdk, capacity)
-            }
-            DiskType::Flat(path, capacity) => {
-                let vmdk = process_disk(
-                    &path,
-                    capacity,
-                    &pipeline,
-                    compression_level,
-                    options.chunk_size,
-                    &mut progress,
-                    &progress_callback,
-                )?;
-                (vmdk, capacity)
-            }
-            DiskType::SplitSparse(extents, base_dir, capacity) => {
-                let vmdk = process_split_sparse_disk(
-                    &extents,
-                    &base_dir,
-                    capacity,
-                    &pipeline,
-                    compression_level,
-                    options.chunk_size,
-                    &mut progress,
-                    &progress_callback,
-                )?;
-                (vmdk, capacity)
-            }
+        // Stream the disk data grain-by-grain into the OVA, compressing in
+        // parallel with a bounded in-flight window.
+        let capacity_bytes = match &disk_type {
+            DiskType::MonolithicSparse(_, capacity) => *capacity,
+            DiskType::Flat(_, capacity) => *capacity,
+            DiskType::SplitSparse(_, _, capacity) => *capacity,
         };
 
-        // Store for later writing
         let output_filename = disk_config.file_name.clone();
-        vmdk_buffers.push((output_filename.clone(), compressed_vmdk, capacity_bytes));
+        let mut stream_entry = ova_writer.add_file_streaming_unsized(&output_filename)?;
+        let mut vmdk_writer = StreamVmdkWriter::new(&mut stream_entry, capacity_bytes)?;
+
+        match disk_type {
+            DiskType::MonolithicSparse(path, _) => {
+                stream_sparse_disk(
+                    &path,
+                    &mut vmdk_writer,
+                    &pipeline,
+                    compression_level,
+                    &mut progress,
+                    &progress_callback,
+                )?;
+            }
+            DiskType::Flat(path, _) => {
+                stream_flat_disk(
+                    &path,
+                    &mut vmdk_writer,
+                    &pipeline,
+                    compression_level,
+                    &mut progress,
+                    &progress_callback,
+                )?;
+            }
+            DiskType::SplitSparse(extents, base_dir, _) => {
+                stream_split_sparse_disk(
+                    &extents,
+                    &base_dir,
+                    &mut vmdk_writer,
+                    &pipeline,
+                    compression_level,
+                    &mut progress,
+                    &progress_callback,
+                )?;
+            }
+        }
+
+        // Finish the stream VMDK (grain tables, directory, footer), then close
+        // the OVA entry (patches the TAR size and records the manifest hash).
+        vmdk_writer.finish()?;
+        let written = stream_entry.finish()?;
 
         // Track disk info for OVF
         disk_infos.push(DiskInfo {
             id: format!("vmdisk{}", disk_index + 1),
             file_ref: format!("file{}", disk_index + 1),
             capacity_bytes,
-            file_size_bytes: 0, // Will be updated after writing
+            file_size_bytes: written,
         });
     }
 
-    // Phase 3: Writing disks to OVA
+    // Phase 3: disks were streamed into the OVA during compression
     progress.phase = ExportPhase::Writing;
     report_progress(progress.clone());
-
-    for (i, (filename, vmdk_data, _)) in vmdk_buffers.iter().enumerate() {
-        disk_infos[i].file_size_bytes = vmdk_data.len() as u64;
-        ova_writer.add_file(filename, vmdk_data)?;
-    }
 
     // Phase 4: Generate and add OVF descriptor
     progress.phase = ExportPhase::Finalizing;
@@ -478,213 +473,242 @@ pub fn export_vm(
     Ok(())
 }
 
-/// Process a single disk: read, compress, and create streamOptimized VMDK.
-fn process_disk(
+/// Raw grain size of streamOptimized output (128 sectors = 64 KB).
+const OUTPUT_GRAIN_SIZE: u64 = DEFAULT_GRAIN_SIZE * SECTOR_SIZE;
+
+/// Groups a grain stream into batches for the parallel pipeline, padding the
+/// final grain to full grain size when the source is not grain-aligned.
+struct GrainBatcher<I: Iterator<Item = Result<Vec<u8>>>> {
+    grains: I,
+    grains_per_batch: usize,
+    grain_size: usize,
+    done: bool,
+}
+
+impl<I: Iterator<Item = Result<Vec<u8>>>> GrainBatcher<I> {
+    fn new(grains: I, grains_per_batch: usize, grain_size: usize) -> Self {
+        Self {
+            grains,
+            grains_per_batch: grains_per_batch.max(1),
+            grain_size,
+            done: false,
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<Vec<u8>>>> Iterator for GrainBatcher<I> {
+    type Item = Result<Vec<Vec<u8>>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(self.grains_per_batch);
+        let mut source_error: Option<Error> = None;
+        while batch.len() < self.grains_per_batch {
+            match self.grains.next() {
+                Some(Ok(mut grain)) => {
+                    if grain.len() < self.grain_size {
+                        // Only the final grain can be short; zero-pad it so
+                        // every compressed grain decompresses to full size.
+                        grain.resize(self.grain_size, 0);
+                    }
+                    batch.push(grain);
+                }
+                Some(Err(e)) => {
+                    source_error = Some(e);
+                    break;
+                }
+                None => {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        if batch.is_empty() {
+            self.done = true;
+            return source_error.map(Err);
+        }
+        if let Some(e) = source_error {
+            self.done = true;
+            return Some(Err(e));
+        }
+        Some(Ok(batch))
+    }
+}
+
+/// Reads a flat extent file as a lazy stream of grain-sized chunks.
+///
+/// Uses bounded buffered reads instead of a memory map: touched pages of a
+/// mapped view stay resident in the process working set until trimmed, so
+/// reading a large disk through one balloons physical memory. Buffered reads
+/// leave paging to the OS cache manager and keep the process footprint flat.
+struct FlatGrainReader {
+    file: BufReader<File>,
+    path: PathBuf,
+    remaining: u64,
+    grain_size: usize,
+}
+
+impl FlatGrainReader {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| Error::io(e, path))?;
+        let size = file.metadata().map_err(|e| Error::io(e, path))?.len();
+        Ok(Self {
+            file: BufReader::with_capacity(READ_BUFFER_SIZE, file),
+            path: path.to_path_buf(),
+            remaining: size,
+            grain_size: OUTPUT_GRAIN_SIZE as usize,
+        })
+    }
+}
+
+impl Iterator for FlatGrainReader {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let len = self.remaining.min(self.grain_size as u64) as usize;
+        let mut grain = vec![0u8; len];
+        if let Err(e) = self.file.read_exact(&mut grain) {
+            return Some(Err(Error::io(e, &self.path)));
+        }
+        self.remaining -= len as u64;
+        Some(Ok(grain))
+    }
+}
+
+/// Runs the bounded parallel compression pipeline over grain batches and
+/// writes compressed grains to the streamOptimized VMDK writer in order.
+fn run_grain_stream<I, S>(
+    grains: I,
+    writer: &mut StreamVmdkWriter<S>,
+    pipeline: &Pipeline,
+    compression_level: u32,
+    progress: &mut ExportProgress,
+    progress_callback: &Option<ProgressCallback>,
+) -> Result<()>
+where
+    I: Iterator<Item = Result<Vec<u8>>> + Send,
+    S: Write,
+{
+    let grains_per_batch = (pipeline.chunk_size() / OUTPUT_GRAIN_SIZE as usize).max(1);
+    let batches = GrainBatcher::new(grains, grains_per_batch, OUTPUT_GRAIN_SIZE as usize);
+
+    pipeline.stream_chunks(
+        batches,
+        |_idx, batch: Vec<Vec<u8>>| -> Result<Vec<Vec<u8>>> {
+            batch
+                .iter()
+                .map(|grain| compress_grain(grain, compression_level))
+                .collect()
+        },
+        |batch_index, compressed: Vec<Vec<u8>>| {
+            let first_grain = batch_index as u64 * grains_per_batch as u64;
+            for (offset, grain) in compressed.iter().enumerate() {
+                let lba = (first_grain + offset as u64) * DEFAULT_GRAIN_SIZE;
+                writer.write_grain(lba, grain)?;
+            }
+
+            // Cap at bytes_total: the zero-padded final grain would overshoot
+            // when the capacity is not grain-aligned.
+            let raw_end = (first_grain + compressed.len() as u64) * OUTPUT_GRAIN_SIZE;
+            progress.bytes_processed = raw_end.min(progress.bytes_total);
+            if let Some(callback) = progress_callback {
+                callback(progress.clone());
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Rejects source grain sizes that do not match the streamOptimized output
+/// grain size; a mismatch cannot be mapped onto the output grain tables.
+fn check_grain_size(grain_size_bytes: u64, path: &Path) -> Result<()> {
+    if grain_size_bytes != OUTPUT_GRAIN_SIZE {
+        return Err(Error::vmdk(format!(
+            "Unsupported grain size {} bytes in '{}' (expected {} bytes)",
+            grain_size_bytes,
+            path.display(),
+            OUTPUT_GRAIN_SIZE
+        )));
+    }
+    Ok(())
+}
+
+/// Streams a flat (preallocated) extent disk grain-by-grain into the writer.
+fn stream_flat_disk<S: Write>(
     flat_path: &Path,
-    capacity_bytes: u64,
+    writer: &mut StreamVmdkWriter<S>,
     pipeline: &Pipeline,
     compression_level: u32,
-    chunk_size: usize,
     progress: &mut ExportProgress,
     progress_callback: &Option<ProgressCallback>,
-) -> Result<Vec<u8>> {
-    // Open the flat extent file
-    let reader = VmdkReader::open(flat_path)?;
-    let file_size = reader.size();
-
-    // Collect all chunks for parallel processing
-    let chunks: Vec<Vec<u8>> = reader
-        .chunks(chunk_size)
-        .collect::<Result<Vec<_>>>()?;
-
-    // Compress chunks in parallel
-    let compressed_chunks: Vec<Vec<u8>> = pipeline.process(chunks, |_idx, chunk| {
-        compress_grain(&chunk, compression_level)
-    })?;
-
-    // Create streamOptimized VMDK in memory
-    let mut vmdk_buffer = Cursor::new(Vec::new());
-    let mut vmdk_writer = StreamVmdkWriter::new(&mut vmdk_buffer, capacity_bytes)?;
-    let _grain_size_bytes = vmdk_writer.grain_size_bytes() as usize;
-
-    // Write compressed grains
-    let mut bytes_written = 0u64;
-    for (chunk_idx, compressed_chunk) in compressed_chunks.into_iter().enumerate() {
-        // Calculate LBA for this chunk (in sectors)
-        let chunk_offset_bytes = chunk_idx as u64 * chunk_size as u64;
-        let lba = chunk_offset_bytes / 512; // Convert to sectors
-
-        // Write the grain (the stream writer handles grain-level addressing)
-        vmdk_writer.write_grain(lba, &compressed_chunk)?;
-
-        // Update progress
-        let original_chunk_size = if chunk_idx < (file_size as usize / chunk_size) {
-            chunk_size as u64
-        } else {
-            file_size - (chunk_idx as u64 * chunk_size as u64)
-        };
-        bytes_written += original_chunk_size;
-        progress.bytes_processed = bytes_written;
-
-        if let Some(ref callback) = progress_callback {
-            callback(progress.clone());
-        }
-    }
-
-    // Finish the VMDK (writes grain tables, directory, footer, etc.)
-    vmdk_writer.finish()?;
-
-    Ok(vmdk_buffer.into_inner())
+) -> Result<()> {
+    let grains = FlatGrainReader::open(flat_path)?;
+    run_grain_stream(
+        grains,
+        writer,
+        pipeline,
+        compression_level,
+        progress,
+        progress_callback,
+    )
 }
 
-/// Process a sparse VMDK: read grains, compress, and create streamOptimized VMDK.
-fn process_sparse_disk(
+/// Streams a monolithic sparse VMDK grain-by-grain into the writer.
+fn stream_sparse_disk<S: Write>(
     sparse_path: &Path,
-    capacity_bytes: u64,
+    writer: &mut StreamVmdkWriter<S>,
     pipeline: &Pipeline,
     compression_level: u32,
-    chunk_size: usize,
     progress: &mut ExportProgress,
     progress_callback: &Option<ProgressCallback>,
-) -> Result<Vec<u8>> {
-    // Open the sparse VMDK
+) -> Result<()> {
     let reader = SparseVmdkReader::open(sparse_path)?;
-
-    // Collect all chunks for parallel processing
-    let chunks: Vec<Vec<u8>> = reader
-        .chunks(chunk_size)
-        .collect::<Result<Vec<_>>>()?;
-
-    let total_chunks = chunks.len();
-
-    // Compress chunks in parallel
-    let compressed_chunks: Vec<Vec<u8>> = pipeline.process(chunks, |_idx, chunk| {
-        compress_grain(&chunk, compression_level)
-    })?;
-
-    // Create streamOptimized VMDK in memory
-    let mut vmdk_buffer = Cursor::new(Vec::new());
-    let mut vmdk_writer = StreamVmdkWriter::new(&mut vmdk_buffer, capacity_bytes)?;
-
-    // Write compressed grains
-    let mut bytes_written = 0u64;
-    for (chunk_idx, compressed_chunk) in compressed_chunks.into_iter().enumerate() {
-        // Calculate LBA for this chunk (in sectors)
-        let chunk_offset_bytes = chunk_idx as u64 * chunk_size as u64;
-        let lba = chunk_offset_bytes / 512; // Convert to sectors
-
-        // Write the grain (the stream writer handles grain-level addressing)
-        vmdk_writer.write_grain(lba, &compressed_chunk)?;
-
-        // Update progress
-        let original_chunk_size = if chunk_idx < total_chunks - 1 {
-            chunk_size as u64
-        } else {
-            capacity_bytes - (chunk_idx as u64 * chunk_size as u64)
-        };
-        bytes_written += original_chunk_size;
-        progress.bytes_processed = bytes_written;
-
-        if let Some(ref callback) = progress_callback {
-            callback(progress.clone());
-        }
-    }
-
-    // Finish the VMDK (writes grain tables, directory, footer, etc.)
-    vmdk_writer.finish()?;
-
-    Ok(vmdk_buffer.into_inner())
+    check_grain_size(reader.grain_size_bytes(), sparse_path)?;
+    run_grain_stream(
+        reader.grains(),
+        writer,
+        pipeline,
+        compression_level,
+        progress,
+        progress_callback,
+    )
 }
 
-/// Process a split sparse VMDK (twoGbMaxExtentSparse): read from multiple extent files,
-/// compress, and create a single streamOptimized VMDK.
-fn process_split_sparse_disk(
+/// Streams a split sparse VMDK (twoGbMaxExtentSparse) grain-by-grain, chaining
+/// the grains of all extents in order.
+fn stream_split_sparse_disk<S: Write>(
     extents: &[Extent],
     base_dir: &Path,
-    capacity_bytes: u64,
+    writer: &mut StreamVmdkWriter<S>,
     pipeline: &Pipeline,
     compression_level: u32,
-    chunk_size: usize,
     progress: &mut ExportProgress,
     progress_callback: &Option<ProgressCallback>,
-) -> Result<Vec<u8>> {
-    // Create a virtual reader that chains multiple sparse extent files
-    // We'll collect chunks from all extents in order
-    let mut all_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut partial_chunk: Vec<u8> = Vec::new();
-
+) -> Result<()> {
+    let mut readers = Vec::with_capacity(extents.len());
     for extent in extents {
         let extent_path = base_dir.join(&extent.filename);
         let reader = SparseVmdkReader::open(&extent_path)?;
-
-        // Read chunks from this extent
-        for chunk_result in reader.chunks(chunk_size) {
-            let chunk = chunk_result?;
-
-            // If we have a partial chunk from the previous extent, combine with current data
-            if !partial_chunk.is_empty() {
-                partial_chunk.extend_from_slice(&chunk);
-
-                // Extract full chunks from the combined data
-                while partial_chunk.len() >= chunk_size {
-                    let full_chunk: Vec<u8> = partial_chunk.drain(..chunk_size).collect();
-                    all_chunks.push(full_chunk);
-                }
-            } else if chunk.len() == chunk_size {
-                all_chunks.push(chunk);
-            } else {
-                // This is a partial chunk (last chunk of extent), save for combining
-                partial_chunk = chunk;
-            }
-        }
+        check_grain_size(reader.grain_size_bytes(), &extent_path)?;
+        readers.push(reader);
     }
 
-    // Don't forget any remaining partial chunk
-    if !partial_chunk.is_empty() {
-        all_chunks.push(partial_chunk);
-    }
-
-    let total_chunks = all_chunks.len();
-
-    // Compress chunks in parallel
-    let compressed_chunks: Vec<Vec<u8>> = pipeline.process(all_chunks, |_idx, chunk| {
-        compress_grain(&chunk, compression_level)
-    })?;
-
-    // Create streamOptimized VMDK in memory
-    let mut vmdk_buffer = Cursor::new(Vec::new());
-    let mut vmdk_writer = StreamVmdkWriter::new(&mut vmdk_buffer, capacity_bytes)?;
-
-    // Write compressed grains
-    let mut bytes_written = 0u64;
-    for (chunk_idx, compressed_chunk) in compressed_chunks.into_iter().enumerate() {
-        // Calculate LBA for this chunk (in sectors)
-        let chunk_offset_bytes = chunk_idx as u64 * chunk_size as u64;
-        let lba = chunk_offset_bytes / 512; // Convert to sectors
-
-        // Write the grain
-        vmdk_writer.write_grain(lba, &compressed_chunk)?;
-
-        // Update progress
-        let original_chunk_size = if chunk_idx < total_chunks - 1 {
-            chunk_size as u64
-        } else {
-            capacity_bytes - (chunk_idx as u64 * chunk_size as u64)
-        };
-        bytes_written += original_chunk_size;
-        progress.bytes_processed = bytes_written;
-
-        if let Some(ref callback) = progress_callback {
-            callback(progress.clone());
-        }
-    }
-
-    // Finish the VMDK
-    vmdk_writer.finish()?;
-
-    Ok(vmdk_buffer.into_inner())
+    // Chained view over all extents; the readers outlive the stream below.
+    let grains = readers.iter().flat_map(|reader| reader.grains());
+    run_grain_stream(
+        grains,
+        writer,
+        pipeline,
+        compression_level,
+        progress,
+        progress_callback,
+    )
 }
-
 /// Calculate total disk size from VMX config.
 fn calculate_total_disk_size(config: &VmxConfig, vmx_dir: &Path) -> Result<u64> {
     let mut total = 0u64;
@@ -700,21 +724,29 @@ fn calculate_total_disk_size(config: &VmxConfig, vmx_dir: &Path) -> Result<u64> 
                 total += sparse_reader.capacity();
             } else {
                 // Text descriptor
-                let content = fs::read_to_string(&vmdk_path)
-                    .map_err(|e| Error::io(e, &vmdk_path))?;
+                let content =
+                    fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
                 let descriptor = parse_descriptor(&content)?;
 
                 // Try flat extent first
-                if let Some(flat_extent) = descriptor.extents.iter().find(|e| e.extent_type == ExtentType::Flat) {
+                if let Some(flat_extent) = descriptor
+                    .extents
+                    .iter()
+                    .find(|e| e.extent_type == ExtentType::Flat)
+                {
                     let flat_path = vmx_dir.join(&flat_extent.filename);
                     if flat_path.exists() {
-                        let metadata = fs::metadata(&flat_path)
-                            .map_err(|e| Error::io(e, &flat_path))?;
+                        let metadata =
+                            fs::metadata(&flat_path).map_err(|e| Error::io(e, &flat_path))?;
                         total += metadata.len();
                     }
                 } else {
                     // Try sparse extents (split sparse VMDK)
-                    for extent in descriptor.extents.iter().filter(|e| e.extent_type == ExtentType::Sparse) {
+                    for extent in descriptor
+                        .extents
+                        .iter()
+                        .filter(|e| e.extent_type == ExtentType::Sparse)
+                    {
                         let extent_path = vmx_dir.join(&extent.filename);
                         if extent_path.exists() {
                             let metadata = fs::metadata(&extent_path)
@@ -866,6 +898,6 @@ mod tests {
 
     #[test]
     fn test_default_chunk_size() {
-        assert_eq!(DEFAULT_CHUNK_SIZE, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_CHUNK_SIZE, 16 * 1024 * 1024);
     }
 }

@@ -130,10 +130,7 @@ impl<'a> OvfBuilder<'a> {
             xml.push_str("    </ovf:Network>\n");
         } else {
             for network in &self.config.networks {
-                let network_name = network
-                    .network_name
-                    .as_deref()
-                    .unwrap_or("VM Network");
+                let network_name = network.network_name.as_deref().unwrap_or("VM Network");
                 xml.push_str(&format!(
                     "    <ovf:Network ovf:name=\"{}\">\n",
                     escape_xml(network_name)
@@ -327,15 +324,9 @@ impl<'a> OvfBuilder<'a> {
         let instance_id = 4 + self.config.disks.len() + index;
         let network = &self.config.networks[index];
 
-        let network_name = network
-            .network_name
-            .as_deref()
-            .unwrap_or("VM Network");
+        let network_name = network.network_name.as_deref().unwrap_or("VM Network");
 
-        let adapter_type = network
-            .virtual_dev
-            .as_deref()
-            .unwrap_or("E1000");
+        let adapter_type = network.virtual_dev.as_deref().unwrap_or("E1000");
 
         let mut xml = String::new();
         xml.push_str("      <ovf:Item>\n");

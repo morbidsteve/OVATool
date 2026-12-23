@@ -2,7 +2,7 @@
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/username/ovatool/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.73%2B-orange.svg)](https://www.rust-lang.org/)
 
 A fast, multithreaded Rust tool for exporting VMware Workstation VMs to OVA format. OVATool is designed as a high-performance replacement for VMware's OVFTool, delivering significantly faster export times through parallel compression and efficient I/O handling.
 
@@ -11,7 +11,7 @@ A fast, multithreaded Rust tool for exporting VMware Workstation VMs to OVA form
 VMware's OVFTool is notoriously slow when exporting large VMs, often leaving CPU, disk I/O, and RAM severely underutilized. OVATool solves this problem by:
 
 - **Parallel compression** - Uses a rayon thread pool to compress multiple chunks simultaneously, fully utilizing all available CPU cores
-- **Memory-mapped I/O** - Efficiently reads large VMDK files without excessive memory allocation
+- **Bounded memory** - Streams disks grain-by-grain through a fixed-size pipeline window, so peak RAM stays constant regardless of VM size
 - **Pipelined architecture** - Overlaps reading, compression, and writing operations for maximum throughput
 - **StreamOptimized VMDK output** - Produces VMware-compatible compressed disk images
 
@@ -20,7 +20,7 @@ For a typical 8-core machine, OVATool achieves **4-5x faster exports** compared 
 ## Features
 
 - **Parallel Compression** - Rayon thread pool distributes compression work across all CPU cores
-- **Memory-Mapped I/O** - Efficiently handles VMs up to 500GB+ without excessive memory usage
+- **Bounded Memory** - Disks stream grain-by-grain through a fixed-size pipeline window, so peak RAM stays constant no matter how large the VM is
 - **StreamOptimized VMDK Output** - VMware-compatible compressed disk format
 - **Progress Tracking** - Real-time progress bar with ETA and throughput statistics
 - **Three Compression Levels** - Choose between fast, balanced, or maximum compression
@@ -31,7 +31,7 @@ For a typical 8-core machine, OVATool achieves **4-5x faster exports** compared 
 
 ### From Source
 
-Requires Rust 1.70 or later.
+Requires Rust 1.73 or later.
 
 ```bash
 # Clone the repository
@@ -122,7 +122,7 @@ Total disk size: 107.37 GB
 | `-o, --output <path>` | Output OVA file path | `<vm-name>.ova` |
 | `-c, --compression <level>` | Compression level: `fast`, `balanced`, `max` | `balanced` |
 | `-t, --threads <count>` | Number of worker threads (0 = auto-detect) | `0` (num_cpus) |
-| `--chunk-size <mb>` | Processing chunk size in megabytes | `64` |
+| `--chunk-size <mb>` | Pipeline batch size in megabytes | `16` |
 | `-q, --quiet` | Suppress progress output | `false` |
 
 ### Compression Levels
@@ -176,7 +176,7 @@ Exporting a 100GB VM on an 8-core system:
 
 ### Build Requirements
 
-- Rust 1.70 or later
+- Rust 1.73 or later
 - Cargo (included with Rust)
 
 ### Supported Platforms

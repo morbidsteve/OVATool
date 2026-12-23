@@ -13,7 +13,6 @@
 use crate::error::{Error, Result};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use std::collections::BTreeMap;
 use std::io::Write;
 
 /// VMDK magic number ("VMDK" as little-endian u32).
@@ -300,8 +299,9 @@ pub struct StreamVmdkWriter<W: Write> {
     header: SparseExtentHeader,
     /// Current position in the file (in bytes).
     current_pos: u64,
-    /// Map of grain index to sector offset where grain data was written.
-    grain_offsets: BTreeMap<u64, u64>,
+    /// Sector offset of each grain's marker, indexed by grain index.
+    /// 0 means the grain is unallocated.
+    grain_offsets: Vec<u32>,
     /// Grain size in bytes.
     grain_size_bytes: u64,
 }
@@ -327,12 +327,16 @@ impl<W: Write> StreamVmdkWriter<W> {
             .map_err(|e| Error::vmdk(format!("Failed to write VMDK header: {}", e)))?;
 
         let grain_size_bytes = header.grain_size * SECTOR_SIZE;
+        let total_grains = header.capacity.div_ceil(header.grain_size);
 
         Ok(Self {
             writer,
             header,
             current_pos: SECTOR_SIZE,
-            grain_offsets: BTreeMap::new(),
+            // Flat table preallocated from the known capacity: 4 bytes per
+            // grain keeps memory flat for the whole export instead of growing
+            // with every grain written.
+            grain_offsets: vec![0u32; total_grains as usize],
             grain_size_bytes,
         })
     }
@@ -359,8 +363,11 @@ impl<W: Write> StreamVmdkWriter<W> {
 
         // Record the offset where the grain data starts (after the marker)
         // The grain table entry points to the sector containing the grain marker
-        let grain_sector = self.current_pos / SECTOR_SIZE;
-        self.grain_offsets.insert(grain_index, grain_sector);
+        let grain_sector = (self.current_pos / SECTOR_SIZE) as u32;
+        let grain_index = grain_index as usize;
+        if grain_index < self.grain_offsets.len() {
+            self.grain_offsets[grain_index] = grain_sector;
+        }
 
         // Write compressed data
         self.writer
@@ -405,9 +412,9 @@ impl<W: Write> StreamVmdkWriter<W> {
             // Build grain table entries
             let mut gt_entries = vec![0u32; GT_ENTRIES_PER_GT as usize];
             for (i, entry) in gt_entries.iter_mut().enumerate() {
-                let grain_index = gt_start_grain + i as u64;
-                if let Some(&offset) = self.grain_offsets.get(&grain_index) {
-                    *entry = offset as u32;
+                let grain_index = (gt_start_grain + i as u64) as usize;
+                if grain_index < self.grain_offsets.len() {
+                    *entry = self.grain_offsets[grain_index];
                 }
             }
 

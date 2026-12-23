@@ -346,6 +346,13 @@ fn test_ova_structure_verification() {
     // Extract list of files in the OVA
     let files = extract_tar_filenames(&contents);
 
+    // OVA spec: the OVF descriptor must be the first entry in the archive
+    assert!(
+        files[0].ends_with(".ovf"),
+        "OVF must be the first entry in the OVA, found {}",
+        files[0]
+    );
+
     // Verify OVF file is present
     let has_ovf = files.iter().any(|f| f.ends_with(".ovf"));
     assert!(has_ovf, "OVA missing OVF descriptor file");

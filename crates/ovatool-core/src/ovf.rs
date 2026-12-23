@@ -7,6 +7,10 @@
 use crate::error::Result;
 use crate::vmx::VmxConfig;
 
+/// Fixed width of `ovf:size` fields in generated descriptors: zero-padded
+/// so streamed sizes can be patched in place without shifting the document.
+pub const SIZE_FIELD_WIDTH: usize = 20;
+
 /// Information about a disk to include in the OVF.
 #[derive(Debug, Clone)]
 pub struct DiskInfo {
@@ -33,6 +37,9 @@ impl<'a> OvfBuilder<'a> {
 
     /// Build the OVF XML descriptor.
     ///
+    /// Disk sizes are zero-padded to [`SIZE_FIELD_WIDTH`] digits so a
+    /// streamed disk's compressed size can be patched in place later.
+    ///
     /// # Arguments
     ///
     /// * `disks` - Information about the disks to include in the OVF.
@@ -41,6 +48,22 @@ impl<'a> OvfBuilder<'a> {
     ///
     /// A string containing the complete OVF XML document.
     pub fn build(&self, disks: &[DiskInfo]) -> Result<String> {
+        Ok(self.build_document(disks, false))
+    }
+
+    /// Build the OVF with fixed-width zero placeholders for every disk
+    /// size.
+    ///
+    /// Used when the descriptor must be written before the disks are
+    /// streamed: the placeholder document is never shorter than the final
+    /// one (natural-format sizes are at most [`SIZE_FIELD_WIDTH`] digits),
+    /// so the entry can be rewritten in place once the streamed sizes are
+    /// known.
+    pub fn build_with_placeholder_sizes(&self, disks: &[DiskInfo]) -> Result<String> {
+        Ok(self.build_document(disks, true))
+    }
+
+    fn build_document(&self, disks: &[DiskInfo], placeholder_sizes: bool) -> String {
         let mut xml = String::new();
 
         // XML declaration
@@ -51,7 +74,7 @@ impl<'a> OvfBuilder<'a> {
         xml.push_str(&self.build_envelope_open());
 
         // References section
-        xml.push_str(&self.build_references(disks));
+        xml.push_str(&self.build_references(disks, placeholder_sizes));
 
         // DiskSection
         xml.push_str(&self.build_disk_section(disks));
@@ -65,7 +88,7 @@ impl<'a> OvfBuilder<'a> {
         // Envelope closing
         xml.push_str("</ovf:Envelope>\n");
 
-        Ok(xml)
+        xml
     }
 
     /// Build the opening Envelope tag with all required namespaces.
@@ -80,7 +103,11 @@ impl<'a> OvfBuilder<'a> {
     }
 
     /// Build the References section listing all disk files.
-    fn build_references(&self, disks: &[DiskInfo]) -> String {
+    ///
+    /// With `placeholder_sizes` the sizes are zero-padded to
+    /// [`SIZE_FIELD_WIDTH`] digits, reserving enough bytes for any final
+    /// natural-format value.
+    fn build_references(&self, disks: &[DiskInfo], placeholder_sizes: bool) -> String {
         let mut xml = String::new();
         xml.push_str("  <ovf:References>\n");
 
@@ -90,9 +117,14 @@ impl<'a> OvfBuilder<'a> {
             } else {
                 "disk.vmdk"
             };
+            let size_str = if placeholder_sizes {
+                format!("{:0width$}", disk.file_size_bytes, width = SIZE_FIELD_WIDTH)
+            } else {
+                disk.file_size_bytes.to_string()
+            };
             xml.push_str(&format!(
                 "    <ovf:File ovf:href=\"{}\" ovf:id=\"{}\" ovf:size=\"{}\"/>\n",
-                filename, disk.file_ref, disk.file_size_bytes
+                filename, disk.file_ref, size_str
             ));
         }
 
@@ -569,12 +601,35 @@ mod tests {
             file_size_bytes: 104857600,
         }];
 
-        let refs = builder.build_references(&disks);
+        let refs = builder.build_references(&disks, false);
         assert!(refs.contains("ovf:References"));
         assert!(refs.contains("ovf:File"));
         assert!(refs.contains("ovf:href=\"disk.vmdk\""));
         assert!(refs.contains("ovf:id=\"file1\""));
         assert!(refs.contains("ovf:size=\"104857600\""));
+    }
+
+    #[test]
+    fn test_placeholder_document_reserves_final_size() {
+        let config = create_test_config();
+        let builder = OvfBuilder::new(&config);
+        let disks = vec![DiskInfo {
+            id: "vmdisk1".to_string(),
+            file_ref: "file1".to_string(),
+            capacity_bytes: 10737418240,
+            file_size_bytes: 0,
+        }];
+
+        let placeholder = builder.build_with_placeholder_sizes(&disks).unwrap();
+        assert!(placeholder.contains(&format!("ovf:size=\"{}\"", "0".repeat(SIZE_FIELD_WIDTH))));
+
+        // Final document with the natural size: never longer than the
+        // placeholder, so the entry can be rewritten in place
+        let mut final_disks = disks.clone();
+        final_disks[0].file_size_bytes = 16540948992;
+        let final_doc = builder.build(&final_disks).unwrap();
+        assert!(final_doc.len() <= placeholder.len());
+        assert!(final_doc.contains("ovf:size=\"16540948992\""));
     }
 
     #[test]

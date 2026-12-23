@@ -247,6 +247,64 @@ pub fn get_vm_info(vmx_path: &Path) -> Result<VmInfo> {
     })
 }
 
+/// Detected source disk layout and capacity.
+enum DiskType {
+    /// Single monolithic sparse VMDK file
+    MonolithicSparse(std::path::PathBuf),
+    /// Flat VMDK with separate data file
+    Flat(std::path::PathBuf),
+    /// Split sparse VMDK (twoGbMaxExtentSparse) with multiple extent files
+    SplitSparse(Vec<Extent>, std::path::PathBuf),
+}
+
+/// Inspect a source disk and classify its layout without reading disk data.
+fn detect_disk_type(vmdk_path: &Path, vmx_dir: &Path) -> Result<(DiskType, u64)> {
+    if is_sparse_vmdk(vmdk_path)? {
+        // Sparse VMDK - the file itself contains the data
+        let sparse_reader = SparseVmdkReader::open(vmdk_path)?;
+        let capacity = sparse_reader.capacity();
+        Ok((
+            DiskType::MonolithicSparse(vmdk_path.to_path_buf()),
+            capacity,
+        ))
+    } else {
+        // Text descriptor - parse it to find the data file(s)
+        let descriptor_content =
+            fs::read_to_string(vmdk_path).map_err(|e| Error::io(e, vmdk_path))?;
+        let descriptor = parse_descriptor(&descriptor_content)?;
+        let capacity = descriptor.disk_size_bytes();
+
+        // Check for flat extent first (monolithicFlat, twoGbMaxExtentFlat)
+        if let Some(flat_extent) = descriptor
+            .extents
+            .iter()
+            .find(|e| e.extent_type == ExtentType::Flat)
+        {
+            let flat_path = vmx_dir.join(&flat_extent.filename);
+            Ok((DiskType::Flat(flat_path), capacity))
+        } else {
+            // Check for sparse extents (twoGbMaxExtentSparse, etc.)
+            let sparse_extents: Vec<Extent> = descriptor
+                .extents
+                .iter()
+                .filter(|e| e.extent_type == ExtentType::Sparse)
+                .cloned()
+                .collect();
+
+            if !sparse_extents.is_empty() {
+                Ok((
+                    DiskType::SplitSparse(sparse_extents, vmx_dir.to_path_buf()),
+                    capacity,
+                ))
+            } else {
+                Err(Error::vmdk(
+                    "No supported extent type found in VMDK descriptor (expected FLAT or SPARSE)",
+                ))
+            }
+        }
+    }
+}
+
 /// Export a VMware VM to OVA format.
 ///
 /// This is the main entry point for the export process. It:
@@ -322,81 +380,49 @@ pub fn export_vm(
     let output_file = File::create(output_path).map_err(|e| Error::io(e, output_path))?;
     let mut ova_writer = OvaWriter::new(output_file)?;
 
-    // Process each disk, streaming grains into the OVA as they compress
+    // The .ovf must be the first entry of the OVA, so every disk's layout
+    // and capacity is detected before any archive bytes are written; only
+    // the compressed sizes stay unknown until streaming ends.
+    let mut plans: Vec<(String, DiskType, u64)> = Vec::new();
+    for disk_config in &config.disks {
+        let vmdk_path = vmx_dir.join(&disk_config.file_name);
+        let (disk_type, capacity_bytes) = detect_disk_type(&vmdk_path, vmx_dir)?;
+        plans.push((disk_config.file_name.clone(), disk_type, capacity_bytes));
+    }
+
+    // OVF descriptor goes first (OVA requirement): written with fixed-width
+    // zero placeholders for the compressed sizes and rewritten in place
+    // once streaming is done.
+    let ovf_builder = OvfBuilder::new(&config);
+    let pending_infos: Vec<DiskInfo> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, capacity))| DiskInfo {
+            id: format!("vmdisk{}", i + 1),
+            file_ref: format!("file{}", i + 1),
+            capacity_bytes: *capacity,
+            file_size_bytes: 0,
+        })
+        .collect();
+    let ovf_filename = format!("{}.ovf", sanitize_filename(&config.display_name));
+    let placeholder_xml = ovf_builder.build_with_placeholder_sizes(&pending_infos)?;
+    ova_writer.add_file(&ovf_filename, placeholder_xml.as_bytes())?;
+
     let mut disk_infos: Vec<DiskInfo> = Vec::new();
 
-    for (disk_index, disk_config) in config.disks.iter().enumerate() {
+    for (disk_index, (output_filename, disk_type, capacity_bytes)) in plans.into_iter().enumerate()
+    {
         progress.phase = ExportPhase::Compressing;
         progress.current_disk = disk_index + 1;
         report_progress(progress.clone());
 
-        // Get the VMDK path
-        let vmdk_path = vmx_dir.join(&disk_config.file_name);
-
-        // Check if this is a sparse VMDK (binary) or a descriptor file (text)
-        // and determine which processing method to use
-        enum DiskType {
-            /// Single monolithic sparse VMDK file
-            MonolithicSparse(std::path::PathBuf, u64),
-            /// Flat VMDK with separate data file
-            Flat(std::path::PathBuf, u64),
-            /// Split sparse VMDK (twoGbMaxExtentSparse) with multiple extent files
-            SplitSparse(Vec<Extent>, std::path::PathBuf, u64),
-        }
-
-        let disk_type = if is_sparse_vmdk(&vmdk_path)? {
-            // Sparse VMDK - the file itself contains the data
-            let sparse_reader = SparseVmdkReader::open(&vmdk_path)?;
-            let capacity = sparse_reader.capacity();
-            DiskType::MonolithicSparse(vmdk_path.clone(), capacity)
-        } else {
-            // Text descriptor - parse it to find the data file(s)
-            let descriptor_content =
-                fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
-            let descriptor = parse_descriptor(&descriptor_content)?;
-            let capacity = descriptor.disk_size_bytes();
-
-            // Check for flat extent first (monolithicFlat, twoGbMaxExtentFlat)
-            if let Some(flat_extent) = descriptor
-                .extents
-                .iter()
-                .find(|e| e.extent_type == ExtentType::Flat)
-            {
-                let flat_path = vmx_dir.join(&flat_extent.filename);
-                DiskType::Flat(flat_path, capacity)
-            } else {
-                // Check for sparse extents (twoGbMaxExtentSparse, etc.)
-                let sparse_extents: Vec<Extent> = descriptor
-                    .extents
-                    .iter()
-                    .filter(|e| e.extent_type == ExtentType::Sparse)
-                    .cloned()
-                    .collect();
-
-                if !sparse_extents.is_empty() {
-                    DiskType::SplitSparse(sparse_extents, vmx_dir.to_path_buf(), capacity)
-                } else {
-                    return Err(Error::vmdk(
-                        "No supported extent type found in VMDK descriptor (expected FLAT or SPARSE)"
-                    ));
-                }
-            }
-        };
-
         // Stream the disk data grain-by-grain into the OVA, compressing in
         // parallel with a bounded in-flight window.
-        let capacity_bytes = match &disk_type {
-            DiskType::MonolithicSparse(_, capacity) => *capacity,
-            DiskType::Flat(_, capacity) => *capacity,
-            DiskType::SplitSparse(_, _, capacity) => *capacity,
-        };
-
-        let output_filename = disk_config.file_name.clone();
         let mut stream_entry = ova_writer.add_file_streaming_unsized(&output_filename)?;
         let mut vmdk_writer = StreamVmdkWriter::new(&mut stream_entry, capacity_bytes)?;
 
         match disk_type {
-            DiskType::MonolithicSparse(path, _) => {
+            DiskType::MonolithicSparse(path) => {
                 stream_sparse_disk(
                     &path,
                     &mut vmdk_writer,
@@ -406,7 +432,7 @@ pub fn export_vm(
                     &progress_callback,
                 )?;
             }
-            DiskType::Flat(path, _) => {
+            DiskType::Flat(path) => {
                 stream_flat_disk(
                     &path,
                     &mut vmdk_writer,
@@ -416,7 +442,7 @@ pub fn export_vm(
                     &progress_callback,
                 )?;
             }
-            DiskType::SplitSparse(extents, base_dir, _) => {
+            DiskType::SplitSparse(extents, base_dir) => {
                 stream_split_sparse_disk(
                     &extents,
                     &base_dir,
@@ -447,20 +473,13 @@ pub fn export_vm(
     progress.phase = ExportPhase::Writing;
     report_progress(progress.clone());
 
-    // Phase 4: Generate and add OVF descriptor
+    // Phase 4: rebuild the OVF descriptor with the streamed sizes and
+    // rewrite the reserved first entry in place
     progress.phase = ExportPhase::Finalizing;
     report_progress(progress.clone());
 
-    let ovf_builder = OvfBuilder::new(&config);
     let ovf_xml = ovf_builder.build(&disk_infos)?;
-
-    // OVF filename is based on VM name
-    let ovf_filename = format!("{}.ovf", sanitize_filename(&config.display_name));
-
-    // OVF should be first in the OVA, but we already wrote disks
-    // In a proper OVA, the order should be: OVF, disks, manifest
-    // For now, we add it after disks - this is still valid OVA
-    ova_writer.add_file(&ovf_filename, ovf_xml.as_bytes())?;
+    ova_writer.rewrite_file(&ovf_filename, ovf_xml.as_bytes())?;
 
     // Finish the OVA (writes manifest and end marker)
     ova_writer.finish()?;

@@ -187,10 +187,14 @@ pub fn create_tar_header_with_mtime(name: &str, size: u64, mtime: u64) -> [u8; 5
     build_tar_header(name, size, mtime)
 }
 
-/// Entry tracking file hash for manifest generation.
+/// Entry tracking file location and hash for manifest generation.
 struct ManifestEntry {
     filename: String,
     hash: String,
+    /// Archive offset of the file's first data byte.
+    data_offset: u64,
+    /// File length in bytes.
+    len: u64,
 }
 
 /// OVA archive writer that creates TAR files with SHA256 manifest.
@@ -232,6 +236,8 @@ impl<W: Write + Seek> OvaWriter<W> {
     /// * `name` - The filename within the archive
     /// * `data` - The file contents
     pub fn add_file(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        let entry_start = self.current_position;
+
         // Compute hash
         let hash = compute_sha256(data);
 
@@ -262,6 +268,8 @@ impl<W: Write + Seek> OvaWriter<W> {
         self.entries.push(ManifestEntry {
             filename: name.to_string(),
             hash,
+            data_offset: entry_start + 512,
+            len: data.len() as u64,
         });
 
         Ok(())
@@ -338,6 +346,58 @@ impl<W: Write + Seek> OvaWriter<W> {
             hasher: Sha256::new(),
             bytes_written: 0,
         })
+    }
+
+    /// Rewrite an already-added file's content in place.
+    ///
+    /// The new content must not be longer than the reserved length: the
+    /// declared size, header, and checksum stay untouched and the reserved
+    /// remainder is filled with spaces (trailing whitespace is valid XML),
+    /// keeping the archive layout unchanged. The manifest hash is updated
+    /// to cover the rewritten content. Used for OVF descriptors written
+    /// before streaming whose disk sizes are only known afterwards.
+    pub fn rewrite_file(&mut self, name: &str, content: &[u8]) -> Result<()> {
+        let (data_offset, len) = {
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| e.filename == name)
+                .ok_or_else(|| Error::ova(format!("file '{}' not found in OVA", name)))?;
+            (entry.data_offset, entry.len)
+        };
+        if content.len() as u64 > len {
+            return Err(Error::ova(format!(
+                "new content of {} bytes exceeds reserved size {} for '{}'",
+                content.len(),
+                len,
+                name
+            )));
+        }
+
+        self.writer
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|e| Error::ova(format!("failed to seek for rewrite: {}", e)))?;
+        self.writer
+            .write_all(content)
+            .map_err(|e| Error::ova(format!("failed to rewrite file content: {}", e)))?;
+        let filler = vec![b' '; (len as usize) - content.len()];
+        self.writer
+            .write_all(&filler)
+            .map_err(|e| Error::ova(format!("failed to write rewrite filler: {}", e)))?;
+        self.writer
+            .seek(SeekFrom::Start(self.current_position))
+            .map_err(|e| Error::ova(format!("failed to restore writer position: {}", e)))?;
+
+        let mut full = content.to_vec();
+        full.resize(len as usize, b' ');
+        let hash = compute_sha256(&full);
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.filename == name)
+            .expect("entry looked up above");
+        entry.hash = hash;
+        Ok(())
     }
 
     /// Finish writing the OVA archive.
@@ -477,6 +537,8 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
         self.ova_writer.entries.push(ManifestEntry {
             filename: self.filename,
             hash,
+            data_offset: self.header_start + 512,
+            len: self.bytes_written,
         });
 
         Ok(self.bytes_written)
@@ -740,6 +802,47 @@ mod tests {
         let sum: u32 = work.iter().map(|&b| b as u32).sum();
         let stored = u32::from_str_radix(std::str::from_utf8(&data[148..154]).unwrap(), 8).unwrap();
         assert_eq!(stored, sum);
+    }
+
+    #[test]
+    fn test_rewrite_file_updates_content_and_hash() {
+        let buffer = Cursor::new(Vec::new());
+        let mut ova_writer = OvaWriter::new(buffer).unwrap();
+        let placeholder = b"<ovf>size=00000000000000000000</ovf>";
+        ova_writer.add_file("disk.ovf", placeholder).unwrap();
+        {
+            let mut stream = ova_writer.add_file_streaming_unsized("disk.vmdk").unwrap();
+            stream.write_all(b"streamdata").unwrap();
+            stream.finish().unwrap();
+        }
+
+        let final_content = b"<ovf>size=16540948992</ovf>";
+        ova_writer
+            .rewrite_file("disk.ovf", &final_content[..])
+            .unwrap();
+
+        let data = ova_writer.finish().unwrap().into_inner();
+
+        // Final content is in the archive at the original position
+        assert!(std::str::from_utf8(&data)
+            .unwrap()
+            .contains(std::str::from_utf8(&final_content[..]).unwrap()));
+
+        // Declared size and header checksum are unchanged (layout intact)
+        let size = u64::from_str_radix(std::str::from_utf8(&data[124..135]).unwrap(), 8).unwrap();
+        assert_eq!(size, placeholder.len() as u64);
+        let mut work = data[..512].to_vec();
+        work[148..156].copy_from_slice(b"        ");
+        let sum: u32 = work.iter().map(|&b| b as u32).sum();
+        let stored = u32::from_str_radix(std::str::from_utf8(&data[148..154]).unwrap(), 8).unwrap();
+        assert_eq!(stored, sum);
+
+        // Manifest hash covers the rewritten content including filler
+        let manifest_pos = find_file_in_tar(&data, "manifest.mf").unwrap();
+        let manifest = String::from_utf8_lossy(&data[manifest_pos + 512..]).to_string();
+        let mut full = final_content.to_vec();
+        full.resize(placeholder.len(), b' ');
+        assert!(manifest.contains(&compute_sha256(&full)));
     }
 
     #[test]

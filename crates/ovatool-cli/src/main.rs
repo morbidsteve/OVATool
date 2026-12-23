@@ -38,8 +38,8 @@ enum Commands {
         #[arg(short, long, default_value = "0")]
         threads: usize,
 
-        /// Chunk size in megabytes for processing.
-        #[arg(long, default_value = "64")]
+        /// Pipeline batch size in megabytes.
+        #[arg(long, default_value = "16")]
         chunk_size: usize,
 
         /// Suppress progress output.

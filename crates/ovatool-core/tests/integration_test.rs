@@ -653,7 +653,7 @@ fn extract_file_from_tar(data: &[u8], filename: &str) -> Option<Vec<u8>> {
 fn test_export_options_defaults() {
     let options = ExportOptions::default();
     assert_eq!(options.compression, CompressionLevel::Balanced);
-    assert_eq!(options.chunk_size, 64 * 1024 * 1024); // 64 MB
+    assert_eq!(options.chunk_size, 16 * 1024 * 1024); // 16 MB
     assert_eq!(options.num_threads, 0); // auto
 }
 

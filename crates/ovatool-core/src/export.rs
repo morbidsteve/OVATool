@@ -32,15 +32,15 @@ use crate::vmdk::{
 };
 use crate::vmx::{parse_vmx, VmxConfig};
 
-/// Default chunk size for processing (64 MB).
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+/// Default batch size for processing (16 MB).
+pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Options for the export process.
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     /// Compression level for VMDK output.
     pub compression: CompressionLevel,
-    /// Size of chunks to process (default 64 MB).
+    /// Size of chunks to process (default 16 MB).
     pub chunk_size: usize,
     /// Number of threads to use (0 = auto).
     pub num_threads: usize,
@@ -853,6 +853,6 @@ mod tests {
 
     #[test]
     fn test_default_chunk_size() {
-        assert_eq!(DEFAULT_CHUNK_SIZE, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_CHUNK_SIZE, 16 * 1024 * 1024);
     }
 }

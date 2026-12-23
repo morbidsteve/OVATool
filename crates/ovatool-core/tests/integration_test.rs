@@ -29,9 +29,13 @@
 //! dd if=/dev/zero of=tests/fixtures/test-vm/test-flat.vmdk bs=1024 count=1024
 //! ```
 
+use flate2::read::DeflateDecoder;
+use ovatool_core::ova::compute_sha256;
+use ovatool_core::vmdk::{SECTOR_SIZE, VMDK_MAGIC};
 use ovatool_core::{
     export_vm, get_vm_info, CompressionLevel, ExportOptions, ExportPhase, ExportProgress,
 };
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -394,11 +398,7 @@ fn test_ova_tar_format_compliance() {
     let contents = std::fs::read(&output_path).unwrap();
 
     // TAR file must be a multiple of 512 bytes
-    assert_eq!(
-        contents.len() % 512,
-        0,
-        "OVA size is not 512-byte aligned"
-    );
+    assert_eq!(contents.len() % 512, 0, "OVA size is not 512-byte aligned");
 
     // Must end with two zero blocks (1024 bytes)
     let end_blocks = &contents[contents.len() - 1024..];
@@ -408,11 +408,7 @@ fn test_ova_tar_format_compliance() {
     );
 
     // Verify USTAR format in first header
-    assert_eq!(
-        &contents[257..263],
-        b"ustar\0",
-        "OVA not in USTAR format"
-    );
+    assert_eq!(&contents[257..263], b"ustar\0", "OVA not in USTAR format");
 
     // Cleanup
     let _ = std::fs::remove_file(&output_path);
@@ -438,8 +434,14 @@ fn test_get_vm_info() {
 
     // Verify disk info
     for disk in &info.disks {
-        assert!(!disk.filename.is_empty(), "Disk filename should not be empty");
-        assert!(!disk.create_type.is_empty(), "Disk create_type should not be empty");
+        assert!(
+            !disk.filename.is_empty(),
+            "Disk filename should not be empty"
+        );
+        assert!(
+            !disk.create_type.is_empty(),
+            "Disk create_type should not be empty"
+        );
     }
 }
 
@@ -488,7 +490,10 @@ fn test_get_vm_info_nonexistent_vmx() {
     let vmx_path = Path::new("/nonexistent/path/to/vm.vmx");
     let result = get_vm_info(vmx_path);
 
-    assert!(result.is_err(), "get_vm_info should fail for nonexistent VMX");
+    assert!(
+        result.is_err(),
+        "get_vm_info should fail for nonexistent VMX"
+    );
 }
 
 // =============================================================================
@@ -595,7 +600,7 @@ fn extract_tar_filenames(data: &[u8]) -> Vec<String> {
         // Parse size and skip to next header
         if let Ok(size_str) = std::str::from_utf8(&data[pos + 124..pos + 135]) {
             if let Ok(size) = u64::from_str_radix(size_str.trim_matches('\0').trim(), 8) {
-                let content_blocks = (size + 511) / 512;
+                let content_blocks = size.div_ceil(512);
                 pos += 512 + (content_blocks * 512) as usize;
                 continue;
             }
@@ -634,7 +639,7 @@ fn extract_file_from_tar(data: &[u8], filename: &str) -> Option<Vec<u8>> {
         }
 
         // Move to next header
-        let content_blocks = (size + 511) / 512;
+        let content_blocks = size.div_ceil(512);
         pos += 512 + (content_blocks * 512) as usize;
     }
 
@@ -649,7 +654,7 @@ fn extract_file_from_tar(data: &[u8], filename: &str) -> Option<Vec<u8>> {
 fn test_export_options_defaults() {
     let options = ExportOptions::default();
     assert_eq!(options.compression, CompressionLevel::Balanced);
-    assert_eq!(options.chunk_size, 64 * 1024 * 1024); // 64 MB
+    assert_eq!(options.chunk_size, 16 * 1024 * 1024); // 16 MB
     assert_eq!(options.num_threads, 0); // auto
 }
 
@@ -712,4 +717,170 @@ fn test_compression_level_values() {
     assert_eq!(CompressionLevel::Fast.to_zlib_level(), 1);
     assert_eq!(CompressionLevel::Balanced.to_zlib_level(), 6);
     assert_eq!(CompressionLevel::Max.to_zlib_level(), 9);
+}
+
+// =============================================================================
+// Streaming Export Round-Trip Tests
+// =============================================================================
+
+/// Builds a minimal monolithicFlat VM in `dir` whose disk contains a
+/// deterministic byte pattern, and returns the VMX path.
+fn build_flat_vm_fixture(dir: &std::path::Path, size_bytes: u64) -> std::path::PathBuf {
+    let flat_path = dir.join("test-flat.vmdk");
+    let mut data = vec![0u8; size_bytes as usize];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = ((i * 31 + 7) % 256) as u8;
+    }
+    std::fs::write(&flat_path, &data).unwrap();
+
+    let descriptor = format!(
+        "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType=\"monolithicFlat\"\n\n# Extent description\nRW {} FLAT \"test-flat.vmdk\" 0\n\n# The Disk Data Base\n#DDB\n\nddb.virtualHWVersion = \"16\"\nddb.adapterType = \"lsilogic\"\n",
+        size_bytes / SECTOR_SIZE
+    );
+    std::fs::write(dir.join("test.vmdk"), descriptor).unwrap();
+
+    let vmx = concat!(
+        "config.version = \"8\"\n",
+        "virtualHW.version = \"16\"\n",
+        "displayName = \"RoundTripVM\"\n",
+        "guestOS = \"ubuntu-64\"\n",
+        "memsize = \"512\"\n",
+        "numvcpus = \"2\"\n",
+        "scsi0.present = \"TRUE\"\n",
+        "scsi0:0.present = \"TRUE\"\n",
+        "scsi0:0.fileName = \"test.vmdk\"\n",
+        "ethernet0.present = \"TRUE\"\n",
+    );
+    let vmx_path = dir.join("test.vmx");
+    std::fs::write(&vmx_path, vmx).unwrap();
+    vmx_path
+}
+
+/// Decodes a streamOptimized VMDK (footer -> grain directory -> grain tables)
+/// and asserts every grain decompresses to the fixture pattern at its LBA.
+fn verify_stream_optimized_grains(vmdk: &[u8], capacity_bytes: u64, grain_size: u64) {
+    let magic = u32::from_le_bytes([vmdk[0], vmdk[1], vmdk[2], vmdk[3]]);
+    assert_eq!(magic, VMDK_MAGIC, "stream VMDK must start with VMDK magic");
+    let version = u32::from_le_bytes([vmdk[4], vmdk[5], vmdk[6], vmdk[7]]);
+    assert_eq!(version, 3, "stream VMDK must be version 3");
+
+    let header_capacity = u64::from_le_bytes([
+        vmdk[12], vmdk[13], vmdk[14], vmdk[15], vmdk[16], vmdk[17], vmdk[18], vmdk[19],
+    ]);
+    assert_eq!(header_capacity * SECTOR_SIZE, capacity_bytes);
+
+    // The footer (header copy with the real GD offset) sits right before the
+    // end-of-stream marker, 1024 bytes from the end of the file.
+    let footer = vmdk.len() - 1024;
+    let gd_offset_sectors = u64::from_le_bytes([
+        vmdk[footer + 56],
+        vmdk[footer + 57],
+        vmdk[footer + 58],
+        vmdk[footer + 59],
+        vmdk[footer + 60],
+        vmdk[footer + 61],
+        vmdk[footer + 62],
+        vmdk[footer + 63],
+    ]);
+
+    let total_grains = capacity_bytes.div_ceil(grain_size);
+    let num_gts = total_grains.div_ceil(512) as usize;
+    let gd_byte = (gd_offset_sectors * SECTOR_SIZE) as usize;
+
+    let pattern = |grain_index: u64, out: &mut [u8]| {
+        let base = (grain_index * grain_size) as usize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let v = base + i;
+            *slot = ((v * 31 + 7) % 256) as u8;
+        }
+    };
+
+    let mut grain_data = vec![0u8; grain_size as usize];
+    let mut expected = vec![0u8; grain_size as usize];
+    for gt_index in 0..num_gts {
+        let gt_sector = u32::from_le_bytes([
+            vmdk[gd_byte + gt_index * 4],
+            vmdk[gd_byte + gt_index * 4 + 1],
+            vmdk[gd_byte + gt_index * 4 + 2],
+            vmdk[gd_byte + gt_index * 4 + 3],
+        ]) as u64;
+        assert!(gt_sector != 0, "grain table {} must be allocated", gt_index);
+        let gt_byte = (gt_sector * SECTOR_SIZE) as usize;
+
+        for slot in 0..512usize {
+            let grain_index = gt_index as u64 * 512 + slot as u64;
+            if grain_index >= total_grains {
+                break;
+            }
+            let grain_sector = u32::from_le_bytes([
+                vmdk[gt_byte + slot * 4],
+                vmdk[gt_byte + slot * 4 + 1],
+                vmdk[gt_byte + slot * 4 + 2],
+                vmdk[gt_byte + slot * 4 + 3],
+            ]) as u64;
+            assert!(grain_sector != 0, "grain {} must be allocated", grain_index);
+
+            // Grain marker: LBA (8 bytes) + compressed size (4 bytes)
+            let marker = (grain_sector * SECTOR_SIZE) as usize;
+            let lba = u64::from_le_bytes([
+                vmdk[marker],
+                vmdk[marker + 1],
+                vmdk[marker + 2],
+                vmdk[marker + 3],
+                vmdk[marker + 4],
+                vmdk[marker + 5],
+                vmdk[marker + 6],
+                vmdk[marker + 7],
+            ]);
+            assert_eq!(
+                lba,
+                grain_index * (grain_size / SECTOR_SIZE),
+                "grain {} has wrong LBA",
+                grain_index
+            );
+            let compressed_size = u32::from_le_bytes([
+                vmdk[marker + 8],
+                vmdk[marker + 9],
+                vmdk[marker + 10],
+                vmdk[marker + 11],
+            ]) as usize;
+
+            let mut decoder =
+                DeflateDecoder::new(&vmdk[marker + 12..marker + 12 + compressed_size]);
+            decoder
+                .read_exact(&mut grain_data)
+                .expect("grain must decompress to full grain size");
+            pattern(grain_index, &mut expected);
+            assert_eq!(
+                grain_data, expected,
+                "grain {} content mismatch",
+                grain_index
+            );
+        }
+    }
+}
+
+#[test]
+fn test_export_roundtrip_flat_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let capacity_bytes = 2 * 1024 * 1024; // 2 MB = 32 grains of 64 KB
+    let grain_size = 128 * SECTOR_SIZE; // output grain size
+    let vmx_path = build_flat_vm_fixture(dir.path(), capacity_bytes);
+
+    let output_path = dir.path().join("roundtrip.ova");
+    let options = ExportOptions::new(CompressionLevel::Balanced, 1024 * 1024, 2);
+    export_vm(&vmx_path, &output_path, options, None).expect("export should succeed");
+
+    let ova = std::fs::read(&output_path).unwrap();
+    let vmdk = extract_file_from_tar(&ova, "test.vmdk").expect("VMDK entry in OVA");
+
+    // The streamed file's manifest hash must match its streamed content.
+    let manifest = extract_file_from_tar(&ova, "manifest.mf").unwrap();
+    let manifest_text = String::from_utf8_lossy(&manifest);
+    assert!(
+        manifest_text.contains(&compute_sha256(&vmdk)),
+        "manifest must contain the streamed VMDK hash"
+    );
+
+    verify_stream_optimized_grains(&vmdk, capacity_bytes, grain_size);
 }

@@ -1,5 +1,10 @@
 //! OVATool CLI - Export VMware VMs to OVA format.
 
+// Per-thread allocator pools: the export pipeline allocates a grain-sized
+// buffer per item across many worker threads.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -38,8 +43,8 @@ enum Commands {
         #[arg(short, long, default_value = "0")]
         threads: usize,
 
-        /// Chunk size in megabytes for processing.
-        #[arg(long, default_value = "64")]
+        /// Pipeline batch size in megabytes.
+        #[arg(long, default_value = "16")]
         chunk_size: usize,
 
         /// Suppress progress output.
@@ -87,7 +92,14 @@ fn main() -> Result<()> {
             chunk_size,
             quiet,
         } => {
-            run_export(&vmx_file, output.as_deref(), compression, threads, chunk_size, quiet)?;
+            run_export(
+                &vmx_file,
+                output.as_deref(),
+                compression,
+                threads,
+                chunk_size,
+                quiet,
+            )?;
         }
         Commands::Info { vmx_file } => {
             show_info(&vmx_file)?;
@@ -125,16 +137,10 @@ fn run_export(
         println!("CPUs:      {}", vm_info.cpus);
         println!("Memory:    {} MB", vm_info.memory_mb);
         println!("Disks:     {}", vm_info.disks.len());
-        println!(
-            "Total:     {}",
-            format_bytes(vm_info.total_disk_size)
-        );
+        println!("Total:     {}", format_bytes(vm_info.total_disk_size));
         println!();
         println!("Output:    {}", output_path.display());
-        println!(
-            "Compression: {:?}",
-            CompressionLevel::from(compression)
-        );
+        println!("Compression: {:?}", CompressionLevel::from(compression));
         println!();
     }
 
@@ -155,30 +161,31 @@ fn run_export(
     };
 
     // Create progress callback
-    let callback: Option<ovatool_core::ProgressCallback> = if let Some(pb_arc) = progress_bar.clone() {
-        Some(Box::new(move |progress: ExportProgress| {
-            let pb = pb_arc.lock().unwrap();
-            pb.set_position(progress.bytes_processed);
+    let callback: Option<ovatool_core::ProgressCallback> =
+        if let Some(pb_arc) = progress_bar.clone() {
+            Some(Box::new(move |progress: ExportProgress| {
+                let pb = pb_arc.lock().unwrap();
+                pb.set_position(progress.bytes_processed);
 
-            // Update message based on phase
-            let phase_msg = match progress.phase {
-                ExportPhase::Parsing => "Parsing...",
-                ExportPhase::Compressing => {
-                    if progress.total_disks > 1 {
-                        "Compressing disk"
-                    } else {
-                        "Compressing..."
+                // Update message based on phase
+                let phase_msg = match progress.phase {
+                    ExportPhase::Parsing => "Parsing...",
+                    ExportPhase::Compressing => {
+                        if progress.total_disks > 1 {
+                            "Compressing disk"
+                        } else {
+                            "Compressing..."
+                        }
                     }
-                }
-                ExportPhase::Writing => "Writing...",
-                ExportPhase::Finalizing => "Finalizing...",
-                ExportPhase::Complete => "Complete!",
-            };
-            pb.set_message(phase_msg.to_string());
-        }))
-    } else {
-        None
-    };
+                    ExportPhase::Writing => "Writing...",
+                    ExportPhase::Finalizing => "Finalizing...",
+                    ExportPhase::Complete => "Complete!",
+                };
+                pb.set_message(phase_msg.to_string());
+            }))
+        } else {
+            None
+        };
 
     // Run the export
     export_vm(vmx_file, &output_path, options, callback)?;
@@ -232,10 +239,7 @@ fn show_info(vmx_file: &std::path::Path) -> Result<()> {
             );
         }
         println!();
-        println!(
-            "Total disk size: {}",
-            format_bytes(vm_info.total_disk_size)
-        );
+        println!("Total disk size: {}", format_bytes(vm_info.total_disk_size));
     }
 
     Ok(())

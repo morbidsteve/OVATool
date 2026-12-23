@@ -11,10 +11,9 @@
 //! - Footer with actual grain directory offset
 
 use crate::error::{Error, Result};
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
-use std::collections::BTreeMap;
-use std::io::{Seek, Write};
+use flate2::{Compress, Compression, FlushCompress, Status};
+use std::cell::RefCell;
+use std::io::Write;
 
 /// VMDK magic number ("VMDK" as little-endian u32).
 pub const VMDK_MAGIC: u32 = 0x564D444B;
@@ -177,7 +176,7 @@ impl SparseExtentHeader {
             gd_offset: GD_AT_END,
             overhead: 0,
             unclean_shutdown: 0,
-            newline_chars: [b'\n', b' ', b'\r', b'\n'],
+            newline_chars: *b"\n \r\n",
             compress_algorithm: COMPRESS_ALGORITHM_DEFLATE,
         }
     }
@@ -250,7 +249,30 @@ impl SparseExtentHeader {
     }
 }
 
+/// Reusable per-thread deflate compressor state for grain compression.
+struct GrainCompressor {
+    level: u32,
+    compress: Compress,
+    scratch: Vec<u8>,
+}
+
+thread_local! {
+    /// One compressor per worker thread; pipeline workers are long-lived, so
+    /// the state survives every grain of an export run.
+    static GRAIN_COMPRESSOR: RefCell<GrainCompressor> = RefCell::new(GrainCompressor {
+        level: 0,
+        // Raw deflate (no zlib header); output stays byte-identical to the
+        // previous DeflateEncoder-based implementation.
+        compress: Compress::new(Compression::new(0), false),
+        scratch: Vec::new(),
+    });
+}
+
 /// Compresses grain data using DEFLATE.
+///
+/// Deflate state is reused per thread: later calls reset the existing
+/// compressor instead of rebuilding it, removing per-grain allocator and
+/// hash-table churn from the export hot path.
 ///
 /// # Arguments
 ///
@@ -261,13 +283,37 @@ impl SparseExtentHeader {
 ///
 /// The compressed data as a `Vec<u8>`.
 pub fn compress_grain(data: &[u8], level: u32) -> Result<Vec<u8>> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
-    encoder
-        .write_all(data)
-        .map_err(|e| Error::vmdk(format!("Failed to compress grain: {}", e)))?;
-    encoder
-        .finish()
-        .map_err(|e| Error::vmdk(format!("Failed to finish compression: {}", e)))
+    GRAIN_COMPRESSOR.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.level != level {
+            state.compress = Compress::new(Compression::new(level), false);
+            state.level = level;
+        } else {
+            // The previous grain's stream ended; reset starts the next one
+            // at the same level without reallocating.
+            state.compress.reset();
+        }
+        let GrainCompressor {
+            compress, scratch, ..
+        } = &mut *state;
+        // Worst-case deflate growth is stored-block overhead (5 bytes per
+        // 16 KB of input plus stream header/trailer); the retry loop below
+        // covers any residual shortfall.
+        scratch.clear();
+        scratch.reserve(data.len() + 64);
+        loop {
+            let status = compress
+                .compress_vec(data, scratch, FlushCompress::Finish)
+                .map_err(|e| Error::vmdk(format!("Failed to compress grain: {}", e)))?;
+            if status == Status::StreamEnd {
+                return Ok(scratch.clone());
+            }
+            // Output capacity exhausted: grow for the remaining input and
+            // continue the stream from where it stopped.
+            let remaining = data.len() - compress.total_in() as usize;
+            scratch.reserve(remaining + 64);
+        }
+    })
 }
 
 /// A writer for creating streamOptimized VMDK files.
@@ -295,18 +341,19 @@ pub fn compress_grain(data: &[u8], level: u32) -> Result<Vec<u8>> {
 /// // Finish writing (writes grain tables, directory, footer)
 /// let _file = writer.finish().unwrap();
 /// ```
-pub struct StreamVmdkWriter<W: Write + Seek> {
+pub struct StreamVmdkWriter<W: Write> {
     writer: W,
     header: SparseExtentHeader,
     /// Current position in the file (in bytes).
     current_pos: u64,
-    /// Map of grain index to sector offset where grain data was written.
-    grain_offsets: BTreeMap<u64, u64>,
+    /// Sector offset of each grain's marker, indexed by grain index.
+    /// 0 means the grain is unallocated.
+    grain_offsets: Vec<u32>,
     /// Grain size in bytes.
     grain_size_bytes: u64,
 }
 
-impl<W: Write + Seek> StreamVmdkWriter<W> {
+impl<W: Write> StreamVmdkWriter<W> {
     /// Creates a new StreamVmdkWriter.
     ///
     /// # Arguments
@@ -327,12 +374,16 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
             .map_err(|e| Error::vmdk(format!("Failed to write VMDK header: {}", e)))?;
 
         let grain_size_bytes = header.grain_size * SECTOR_SIZE;
+        let total_grains = header.capacity.div_ceil(header.grain_size);
 
         Ok(Self {
             writer,
             header,
             current_pos: SECTOR_SIZE,
-            grain_offsets: BTreeMap::new(),
+            // Flat table preallocated from the known capacity: 4 bytes per
+            // grain keeps memory flat for the whole export instead of growing
+            // with every grain written.
+            grain_offsets: vec![0u32; total_grains as usize],
             grain_size_bytes,
         })
     }
@@ -359,8 +410,11 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
 
         // Record the offset where the grain data starts (after the marker)
         // The grain table entry points to the sector containing the grain marker
-        let grain_sector = self.current_pos / SECTOR_SIZE;
-        self.grain_offsets.insert(grain_index, grain_sector);
+        let grain_sector = (self.current_pos / SECTOR_SIZE) as u32;
+        let grain_index = grain_index as usize;
+        if grain_index < self.grain_offsets.len() {
+            self.grain_offsets[grain_index] = grain_sector;
+        }
 
         // Write compressed data
         self.writer
@@ -393,8 +447,8 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
     /// The underlying writer on success.
     pub fn finish(mut self) -> Result<W> {
         // Calculate number of grain tables needed
-        let total_grains = (self.header.capacity + self.header.grain_size - 1) / self.header.grain_size;
-        let num_gts = (total_grains + GT_ENTRIES_PER_GT as u64 - 1) / GT_ENTRIES_PER_GT as u64;
+        let total_grains = self.header.capacity.div_ceil(self.header.grain_size);
+        let num_gts = total_grains.div_ceil(GT_ENTRIES_PER_GT as u64);
 
         // Write grain tables
         let mut gt_offsets: Vec<u64> = Vec::with_capacity(num_gts as usize);
@@ -405,9 +459,9 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
             // Build grain table entries
             let mut gt_entries = vec![0u32; GT_ENTRIES_PER_GT as usize];
             for (i, entry) in gt_entries.iter_mut().enumerate() {
-                let grain_index = gt_start_grain + i as u64;
-                if let Some(&offset) = self.grain_offsets.get(&grain_index) {
-                    *entry = offset as u32;
+                let grain_index = (gt_start_grain + i as u64) as usize;
+                if grain_index < self.grain_offsets.len() {
+                    *entry = self.grain_offsets[grain_index];
                 }
             }
 
@@ -419,7 +473,7 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
             }
 
             // Write grain table marker
-            let gt_size_sectors = (GT_ENTRIES_PER_GT * 4 + SECTOR_SIZE as u32 - 1) / SECTOR_SIZE as u32;
+            let gt_size_sectors = (GT_ENTRIES_PER_GT * 4).div_ceil(SECTOR_SIZE as u32);
             let gt_marker = Marker::new(MarkerType::GrainTable, gt_size_sectors as u64);
             self.writer
                 .write_all(&gt_marker.to_bytes())
@@ -448,7 +502,7 @@ impl<W: Write + Seek> StreamVmdkWriter<W> {
         }
 
         // Write grain directory marker
-        let gd_size_sectors = (num_gts * 4 + SECTOR_SIZE - 1) / SECTOR_SIZE;
+        let gd_size_sectors = (num_gts * 4).div_ceil(SECTOR_SIZE);
         let gd_marker = Marker::new(MarkerType::GrainDirectory, gd_size_sectors);
         self.writer
             .write_all(&gd_marker.to_bytes())
@@ -547,8 +601,7 @@ mod tests {
         assert_eq!(num_sectors, 4);
 
         // Check marker_type
-        let marker_type =
-            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let marker_type = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         assert_eq!(marker_type, MarkerType::GrainTable as u32);
     }
 
@@ -575,6 +628,38 @@ mod tests {
         let compressed = compress_grain(&data, 6).unwrap();
         assert!(!compressed.is_empty());
         assert!(compressed.len() < data.len());
+    }
+
+    #[test]
+    fn test_compress_grain_reused_state_matches_fresh_encoder() {
+        use flate2::write::DeflateEncoder;
+
+        let a = vec![0x5Au8; 64 * 1024];
+        let b: Vec<u8> = (0..64 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
+
+        // Warm the thread-local state, then compress through the reuse path.
+        let _ = compress_grain(&a, 6).unwrap();
+        let reused = compress_grain(&b, 6).unwrap();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        encoder.write_all(&b).unwrap();
+        let fresh = encoder.finish().unwrap();
+        assert_eq!(reused, fresh);
+    }
+
+    #[test]
+    fn test_compress_grain_level_change_matches_fresh_encoder() {
+        use flate2::write::DeflateEncoder;
+
+        let data = vec![0u8; 64 * 1024];
+        // Warm at level 1, then switch levels on the same thread state.
+        let _ = compress_grain(&data, 1).unwrap();
+        let reused = compress_grain(&data, 9).unwrap();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(9));
+        encoder.write_all(&data).unwrap();
+        let fresh = encoder.finish().unwrap();
+        assert_eq!(reused, fresh);
     }
 
     #[test]

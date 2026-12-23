@@ -131,7 +131,9 @@ fn test_writer_writes_grain_data() {
     let compressed = compress_grain(&grain_data, 6).expect("Failed to compress");
 
     // Write the grain at LBA 0
-    writer.write_grain(0, &compressed).expect("Failed to write grain");
+    writer
+        .write_grain(0, &compressed)
+        .expect("Failed to write grain");
 
     let result = writer.finish().expect("Failed to finish");
     let data = result.into_inner();
@@ -155,7 +157,10 @@ fn test_compress_grain_random_data() {
     let compressed = compress_grain(&data, 6).expect("Failed to compress grain");
 
     // Should produce valid output
-    assert!(!compressed.is_empty(), "Compressed output should not be empty");
+    assert!(
+        !compressed.is_empty(),
+        "Compressed output should not be empty"
+    );
 
     // Verify decompression
     use flate2::read::DeflateDecoder;

@@ -5,8 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-
-use rayon::prelude::*;
+use std::thread;
 
 use crate::error::{Error, Result};
 
@@ -40,7 +39,7 @@ pub struct PipelineConfig {
     pub chunk_size: usize,
     /// Compression level for output.
     pub compression_level: CompressionLevel,
-    /// Number of threads to use. 0 means use rayon's default (usually number of CPUs).
+    /// Number of worker threads to use. 0 means auto-detect (number of CPUs).
     pub num_threads: usize,
 }
 
@@ -49,7 +48,7 @@ impl Default for PipelineConfig {
         Self {
             chunk_size: 1024 * 1024, // 1 MB default
             compression_level: CompressionLevel::default(),
-            num_threads: 0, // Use rayon's default
+            num_threads: 0, // Auto-detect
         }
     }
 }
@@ -149,27 +148,12 @@ impl ProgressTracker {
 #[derive(Debug)]
 pub struct Pipeline {
     config: PipelineConfig,
-    thread_pool: Option<rayon::ThreadPool>,
 }
 
 impl Pipeline {
     /// Create a new pipeline with the given configuration.
     pub fn new(config: PipelineConfig) -> Self {
-        let thread_pool = if config.num_threads > 0 {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(config.num_threads)
-                    .build()
-                    .expect("Failed to build thread pool"),
-            )
-        } else {
-            None
-        };
-
-        Self {
-            config,
-            thread_pool,
-        }
+        Self { config }
     }
 
     /// Get the zlib compression level.
@@ -182,92 +166,171 @@ impl Pipeline {
         self.config.chunk_size
     }
 
-    /// Process chunks in parallel using the provided processor function.
-    ///
-    /// The processor function receives the chunk index and data, and returns
-    /// a result. Results are reordered to match the input order.
-    ///
-    /// # Arguments
-    ///
-    /// * `chunks` - Vector of byte chunks to process
-    /// * `processor` - Function to process each chunk, receives (index, data)
-    ///
-    /// # Returns
-    ///
-    /// Vector of processed results in the same order as input chunks.
-    pub fn process<F, T>(&self, chunks: Vec<Vec<u8>>, processor: F) -> Result<Vec<T>>
-    where
-        F: Fn(usize, Vec<u8>) -> Result<T> + Send + Sync,
-        T: Send,
-    {
-        if chunks.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Process chunks in parallel and collect results with their indices
-        let process_indexed = |chunks: Vec<Vec<u8>>| -> Result<Vec<T>> {
-            // Create indexed chunks
-            let indexed_chunks: Vec<(usize, Vec<u8>)> =
-                chunks.into_iter().enumerate().collect();
-
-            // Process in parallel, collecting (index, result) pairs
-            let results: std::result::Result<BTreeMap<usize, T>, Error> = indexed_chunks
-                .into_par_iter()
-                .map(|(idx, chunk)| {
-                    processor(idx, chunk).map(|result| (idx, result))
-                })
-                .collect();
-
-            // Convert BTreeMap to Vec (BTreeMap maintains order by key)
-            let ordered_map = results?;
-            Ok(ordered_map.into_values().collect())
-        };
-
-        // Use custom thread pool if configured, otherwise use global pool
-        match &self.thread_pool {
-            Some(pool) => pool.install(|| process_indexed(chunks)),
-            None => process_indexed(chunks),
+    /// Returns the resolved worker count for streaming operations.
+    fn worker_count(&self) -> usize {
+        if self.config.num_threads > 0 {
+            self.config.num_threads
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
         }
     }
 
-    /// Process chunks with progress tracking.
+    /// Process a lazy stream of chunks in parallel, feeding results to a sink
+    /// in input order.
     ///
-    /// Same as `process` but updates a progress tracker.
-    pub fn process_with_progress<F, T>(
-        &self,
-        chunks: Vec<Vec<u8>>,
-        processor: F,
-        tracker: &ProgressTracker,
-    ) -> Result<Vec<T>>
+    /// Chunks are pulled from `source` lazily and only a bounded window of
+    /// work (worker count + 2 chunks) is in flight at any time, so memory
+    /// stays constant regardless of stream length. The
+    /// sink runs on the calling thread and sees results in source order.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Lazy iterator of chunks (e.g. reading a disk a chunk at a time)
+    /// * `processor` - Function to process each chunk, receives (index, chunk)
+    /// * `sink` - Receives (index, result) in input order
+    ///
+    /// # Errors
+    ///
+    /// The first error from the source, the processor, or the sink cancels the
+    /// stream and is returned after all worker threads have exited.
+    pub fn stream_chunks<I, C, F, T, S>(&self, source: I, processor: F, mut sink: S) -> Result<()>
     where
-        F: Fn(usize, Vec<u8>) -> Result<(T, u64)> + Send + Sync,
+        I: Iterator<Item = Result<C>> + Send,
+        C: Send,
+        F: Fn(usize, C) -> Result<T> + Send + Sync,
         T: Send,
+        S: FnMut(usize, T) -> Result<()>,
     {
-        if chunks.is_empty() {
-            return Ok(Vec::new());
-        }
+        let workers = self.worker_count().max(1);
+        let window = workers + 2;
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<(usize, C)>(window);
+        // Bounded so a slow sink backpressures the workers instead of letting
+        // compressed results accumulate without limit.
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<(usize, Result<T>)>(window);
+        let (abort_tx, abort_rx) = crossbeam_channel::bounded::<()>(1);
 
-        let process_indexed = |chunks: Vec<Vec<u8>>| -> Result<Vec<T>> {
-            let indexed_chunks: Vec<(usize, Vec<u8>)> =
-                chunks.into_iter().enumerate().collect();
+        let mut first_error: Option<Error> = None;
 
-            let results: std::result::Result<BTreeMap<usize, T>, Error> = indexed_chunks
-                .into_par_iter()
-                .map(|(idx, chunk)| {
-                    let input_len = chunk.len() as u64;
-                    let (result, output_len) = processor(idx, chunk)?;
-                    tracker.update(input_len, output_len);
-                    Ok((idx, result))
-                })
-                .collect();
+        thread::scope(|scope| {
+            // Producer: pulls from the source and feeds the bounded queue. The
+            // select lets it abort when the sink hits an error, so it cannot
+            // deadlock on a full queue that nobody will drain.
+            let producer = scope.spawn(move || -> Option<Error> {
+                for (idx, chunk) in source.enumerate() {
+                    let chunk = match chunk {
+                        Ok(chunk) => chunk,
+                        Err(e) => return Some(e),
+                    };
+                    crossbeam_channel::select! {
+                        send(work_tx, (idx, chunk)) -> res => {
+                            if res.is_err() {
+                                // All workers are gone; stop feeding the queue.
+                                return None;
+                            }
+                        }
+                        recv(abort_rx) -> _abort => {
+                            // Cancelled downstream.
+                            return None;
+                        }
+                    }
+                }
+                None
+            });
 
-            let ordered_map = results?;
-            Ok(ordered_map.into_values().collect())
-        };
+            let work_rx_ref = &work_rx;
+            let processor_ref = &processor;
+            let mut worker_handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let tx = result_tx.clone();
+                let handle = scope.spawn(move || {
+                    while let Ok((idx, chunk)) = work_rx_ref.recv() {
+                        match processor_ref(idx, chunk) {
+                            Ok(result) => {
+                                if tx.send((idx, Ok(result))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send((idx, Err(e)));
+                                break;
+                            }
+                        }
+                    }
+                });
+                worker_handles.push(handle);
+            }
 
-        match &self.thread_pool {
-            Some(pool) => pool.install(|| process_indexed(chunks)),
-            None => process_indexed(chunks),
+            // Only the per-worker clones own senders now; dropping ours lets
+            // the result channel close once the workers finish.
+            drop(result_tx);
+
+            // Sink: reorder and deliver results in input order on this thread.
+            let mut next_index = 0usize;
+            let mut reorder: BTreeMap<usize, Result<T>> = BTreeMap::new();
+            let mut cancelled = false;
+
+            for (idx, result) in &result_rx {
+                reorder.insert(idx, result);
+                while let Some(result) = reorder.remove(&next_index) {
+                    match result {
+                        Ok(value) => {
+                            if let Err(e) = sink(next_index, value) {
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                                cancelled = true;
+                            }
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                            cancelled = true;
+                        }
+                    }
+                    if cancelled {
+                        break;
+                    }
+                    next_index += 1;
+                }
+                if cancelled {
+                    break;
+                }
+            }
+
+            // Cancel the producer if the sink or a worker failed first.
+            if cancelled {
+                let _ = abort_tx.send(());
+            }
+            drop(abort_tx);
+
+            // If the sink was cancelled, workers may still be blocked on the
+            // bounded result channel; drain until they exit so the channel
+            // disconnects and the joins below complete.
+            if cancelled {
+                for _ in &result_rx {}
+            }
+
+            if let Some(e) = producer
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            for handle in worker_handles {
+                if let Err(p) = handle.join() {
+                    std::panic::resume_unwind(p);
+                }
+            }
+        });
+
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }
@@ -281,6 +344,25 @@ impl Default for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `processor` over `chunks` through the streaming pipeline and
+    /// collects the ordered results.
+    fn collect_chunks<P, T>(
+        pipeline: &Pipeline,
+        chunks: Vec<Vec<u8>>,
+        processor: P,
+    ) -> Result<Vec<T>>
+    where
+        P: Fn(usize, Vec<u8>) -> Result<T> + Send + Sync,
+        T: Send,
+    {
+        let mut results = Vec::new();
+        pipeline.stream_chunks(chunks.into_iter().map(Ok), processor, |_idx, value| {
+            results.push(value);
+            Ok(())
+        })?;
+        Ok(results)
+    }
 
     #[test]
     fn test_compression_level_to_zlib() {
@@ -385,9 +467,7 @@ mod tests {
     fn test_pipeline_process_empty() {
         let pipeline = Pipeline::default();
         let chunks: Vec<Vec<u8>> = vec![];
-        let results: Vec<usize> = pipeline
-            .process(chunks, |idx, _data| Ok(idx))
-            .unwrap();
+        let results: Vec<usize> = collect_chunks(&pipeline, chunks, |idx, _data| Ok(idx)).unwrap();
         assert!(results.is_empty());
     }
 
@@ -401,9 +481,8 @@ mod tests {
             vec![10, 11, 12],
         ];
 
-        let results: Vec<usize> = pipeline
-            .process(chunks, |_idx, data| Ok(data.len()))
-            .unwrap();
+        let results: Vec<usize> =
+            collect_chunks(&pipeline, chunks, |_idx, data| Ok(data.len())).unwrap();
 
         assert_eq!(results.len(), 4);
         assert!(results.iter().all(|&len| len == 3));
@@ -412,13 +491,9 @@ mod tests {
     #[test]
     fn test_pipeline_preserves_order() {
         let pipeline = Pipeline::default();
-        let chunks: Vec<Vec<u8>> = (0..10)
-            .map(|i| vec![i as u8])
-            .collect();
+        let chunks: Vec<Vec<u8>> = (0..10).map(|i| vec![i as u8]).collect();
 
-        let results: Vec<u8> = pipeline
-            .process(chunks, |_idx, data| Ok(data[0]))
-            .unwrap();
+        let results: Vec<u8> = collect_chunks(&pipeline, chunks, |_idx, data| Ok(data[0])).unwrap();
 
         assert_eq!(results.len(), 10);
         for (i, &val) in results.iter().enumerate() {
@@ -431,16 +506,10 @@ mod tests {
         let config = PipelineConfig::new(1024, CompressionLevel::Balanced, 2);
         let pipeline = Pipeline::new(config);
 
-        let chunks: Vec<Vec<u8>> = vec![
-            vec![1],
-            vec![2],
-            vec![3],
-            vec![4],
-        ];
+        let chunks: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![3], vec![4]];
 
-        let results: Vec<u8> = pipeline
-            .process(chunks, |_idx, data| Ok(data[0] * 2))
-            .unwrap();
+        let results: Vec<u8> =
+            collect_chunks(&pipeline, chunks, |_idx, data| Ok(data[0] * 2)).unwrap();
 
         assert_eq!(results, vec![2, 4, 6, 8]);
     }
@@ -448,13 +517,9 @@ mod tests {
     #[test]
     fn test_pipeline_error_propagation() {
         let pipeline = Pipeline::default();
-        let chunks: Vec<Vec<u8>> = vec![
-            vec![1],
-            vec![2],
-            vec![3],
-        ];
+        let chunks: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![3]];
 
-        let result: Result<Vec<u8>> = pipeline.process(chunks, |idx, _data| {
+        let result: Result<Vec<u8>> = collect_chunks(&pipeline, chunks, |idx, _data| {
             if idx == 1 {
                 Err(Error::pipeline("test error"))
             } else {
@@ -472,17 +537,22 @@ mod tests {
         let pipeline = Pipeline::default();
         let tracker = ProgressTracker::new(3, 300);
 
-        let chunks: Vec<Vec<u8>> = vec![
-            vec![0; 100],
-            vec![0; 100],
-            vec![0; 100],
-        ];
+        let chunks: Vec<Vec<u8>> = vec![vec![0; 100], vec![0; 100], vec![0; 100]];
 
-        let results: Vec<usize> = pipeline
-            .process_with_progress(chunks, |_idx, data| {
-                let compressed_size = data.len() / 2;
-                Ok((data.len(), compressed_size as u64))
-            }, &tracker)
+        let mut results = Vec::new();
+        pipeline
+            .stream_chunks(
+                chunks.into_iter().map(Ok),
+                |_idx, data| {
+                    let compressed_size = (data.len() / 2) as u64;
+                    Ok((data.len() as u64, compressed_size))
+                },
+                |_idx, (input_len, output_len)| {
+                    tracker.update(input_len, output_len);
+                    results.push(input_len);
+                    Ok(())
+                },
+            )
             .unwrap();
 
         assert_eq!(results.len(), 3);

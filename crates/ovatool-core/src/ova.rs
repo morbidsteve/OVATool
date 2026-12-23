@@ -82,6 +82,88 @@ impl<W: Write> Write for Sha256Writer<W> {
     }
 }
 
+/// Encode a TAR size field (12 bytes): USTAR octal up to 8 GiB, GNU
+/// base-256 binary above that (11 octal digits cannot express 8 GiB).
+fn encode_tar_size(size: u64) -> [u8; 12] {
+    let mut field = [0u8; 12];
+    if size <= 0o77777777777 {
+        let s = format!("{:011o}", size);
+        field[..11].copy_from_slice(s.as_bytes());
+    } else {
+        field[0] = 0x80;
+        field[4..12].copy_from_slice(&size.to_be_bytes());
+    }
+    field
+}
+
+/// Recompute and store the TAR checksum: sum of all bytes with the
+/// checksum field treated as spaces, written as 6 octal digits + NUL + space.
+fn write_tar_checksum(header: &mut [u8; 512]) {
+    header[148..156].copy_from_slice(b"        ");
+    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let s = format!("{:06o}\0 ", checksum);
+    header[148..156].copy_from_slice(s.as_bytes());
+}
+
+/// Patch the size field of a TAR header in place and refresh its checksum.
+fn patch_header_size(header: &mut [u8; 512], size: u64) {
+    header[124..136].copy_from_slice(&encode_tar_size(size));
+    write_tar_checksum(header);
+}
+
+/// Build a USTAR header block with the given name, size, and mtime.
+fn build_tar_header(name: &str, size: u64, mtime: u64) -> [u8; 512] {
+    let mut header = [0u8; 512];
+
+    // Name at offset 0 (100 bytes, null-terminated)
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(99);
+    header[..name_len].copy_from_slice(&name_bytes[..name_len]);
+
+    // Mode at offset 100 (8 bytes, octal "0000644\0")
+    header[100..107].copy_from_slice(b"0000644");
+    header[107] = 0;
+
+    // UID at offset 108 (8 bytes, octal "0000000\0")
+    header[108..115].copy_from_slice(b"0000000");
+    header[115] = 0;
+
+    // GID at offset 116 (8 bytes, octal "0000000\0")
+    header[116..123].copy_from_slice(b"0000000");
+    header[123] = 0;
+
+    // Size at offset 124 (USTAR octal, GNU base-256 above 8 GiB)
+    header[124..136].copy_from_slice(&encode_tar_size(size));
+
+    // Mtime at offset 136 (12 bytes, octal unix timestamp)
+    let mtime_str = format!("{:011o}", mtime);
+    header[136..147].copy_from_slice(mtime_str.as_bytes());
+    header[147] = 0;
+
+    // Checksum placeholder at offset 148 (8 bytes of spaces for calculation)
+    header[148..156].copy_from_slice(b"        ");
+
+    // Type flag at offset 156 (1 byte, '0' for regular file)
+    header[156] = b'0';
+
+    // Link name at offset 157 (100 bytes, empty for regular files)
+    // Already zeros
+
+    // USTAR indicator at offset 257 ("ustar\0" + version "00")
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+
+    // User name at offset 265 (32 bytes)
+    header[265..269].copy_from_slice(b"root");
+
+    // Group name at offset 297 (32 bytes)
+    header[297..301].copy_from_slice(b"root");
+
+    write_tar_checksum(&mut header);
+
+    header
+}
+
 /// Create a USTAR TAR header for a regular file.
 ///
 /// # Arguments
@@ -93,122 +175,16 @@ impl<W: Write> Write for Sha256Writer<W> {
 ///
 /// A 512-byte TAR header block.
 pub fn create_tar_header(name: &str, size: u64) -> [u8; 512] {
-    let mut header = [0u8; 512];
-
-    // Name at offset 0 (100 bytes, null-terminated)
-    let name_bytes = name.as_bytes();
-    let name_len = name_bytes.len().min(99);
-    header[..name_len].copy_from_slice(&name_bytes[..name_len]);
-
-    // Mode at offset 100 (8 bytes, octal "0000644\0")
-    header[100..107].copy_from_slice(b"0000644");
-    header[107] = 0;
-
-    // UID at offset 108 (8 bytes, octal "0000000\0")
-    header[108..115].copy_from_slice(b"0000000");
-    header[115] = 0;
-
-    // GID at offset 116 (8 bytes, octal "0000000\0")
-    header[116..123].copy_from_slice(b"0000000");
-    header[123] = 0;
-
-    // Size at offset 124 (12 bytes, octal with null/space terminator)
-    let size_str = format!("{:011o}", size);
-    header[124..135].copy_from_slice(size_str.as_bytes());
-    header[135] = 0;
-
-    // Mtime at offset 136 (12 bytes, octal unix timestamp)
     let mtime = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mtime_str = format!("{:011o}", mtime);
-    header[136..147].copy_from_slice(mtime_str.as_bytes());
-    header[147] = 0;
-
-    // Checksum placeholder at offset 148 (8 bytes of spaces for initial calculation)
-    header[148..156].copy_from_slice(b"        ");
-
-    // Type flag at offset 156 (1 byte, '0' for regular file)
-    header[156] = b'0';
-
-    // Link name at offset 157 (100 bytes, empty for regular files)
-    // Already zeros
-
-    // USTAR indicator at offset 257 ("ustar\0" + version "00")
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-
-    // User name at offset 265 (32 bytes)
-    header[265..269].copy_from_slice(b"root");
-
-    // Group name at offset 297 (32 bytes)
-    header[297..301].copy_from_slice(b"root");
-
-    // Calculate checksum (sum of all bytes, treating checksum field as spaces)
-    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-    let checksum_str = format!("{:06o}\0 ", checksum);
-    header[148..156].copy_from_slice(checksum_str.as_bytes());
-
-    header
+    build_tar_header(name, size, mtime)
 }
 
 /// Create a USTAR TAR header with a specific timestamp (for testing).
 pub fn create_tar_header_with_mtime(name: &str, size: u64, mtime: u64) -> [u8; 512] {
-    let mut header = [0u8; 512];
-
-    // Name at offset 0 (100 bytes, null-terminated)
-    let name_bytes = name.as_bytes();
-    let name_len = name_bytes.len().min(99);
-    header[..name_len].copy_from_slice(&name_bytes[..name_len]);
-
-    // Mode at offset 100 (8 bytes, octal "0000644\0")
-    header[100..107].copy_from_slice(b"0000644");
-    header[107] = 0;
-
-    // UID at offset 108 (8 bytes, octal "0000000\0")
-    header[108..115].copy_from_slice(b"0000000");
-    header[115] = 0;
-
-    // GID at offset 116 (8 bytes, octal "0000000\0")
-    header[116..123].copy_from_slice(b"0000000");
-    header[123] = 0;
-
-    // Size at offset 124 (12 bytes, octal with null/space terminator)
-    let size_str = format!("{:011o}", size);
-    header[124..135].copy_from_slice(size_str.as_bytes());
-    header[135] = 0;
-
-    // Mtime at offset 136 (12 bytes, octal unix timestamp)
-    let mtime_str = format!("{:011o}", mtime);
-    header[136..147].copy_from_slice(mtime_str.as_bytes());
-    header[147] = 0;
-
-    // Checksum placeholder at offset 148 (8 bytes of spaces for initial calculation)
-    header[148..156].copy_from_slice(b"        ");
-
-    // Type flag at offset 156 (1 byte, '0' for regular file)
-    header[156] = b'0';
-
-    // Link name at offset 157 (100 bytes, empty for regular files)
-    // Already zeros
-
-    // USTAR indicator at offset 257 ("ustar\0" + version "00")
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-
-    // User name at offset 265 (32 bytes)
-    header[265..269].copy_from_slice(b"root");
-
-    // Group name at offset 297 (32 bytes)
-    header[297..301].copy_from_slice(b"root");
-
-    // Calculate checksum (sum of all bytes, treating checksum field as spaces)
-    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-    let checksum_str = format!("{:06o}\0 ", checksum);
-    header[148..156].copy_from_slice(checksum_str.as_bytes());
-
-    header
+    build_tar_header(name, size, mtime)
 }
 
 /// Entry tracking file hash for manifest generation.
@@ -323,6 +299,7 @@ impl<W: Write + Seek> OvaWriter<W> {
             ova_writer: self,
             filename: name.to_string(),
             header_start,
+            header,
             expected_size: Some(size),
             hasher: Sha256::new(),
             bytes_written: 0,
@@ -356,6 +333,7 @@ impl<W: Write + Seek> OvaWriter<W> {
             ova_writer: self,
             filename: name.to_string(),
             header_start,
+            header,
             expected_size: None,
             hasher: Sha256::new(),
             bytes_written: 0,
@@ -424,6 +402,9 @@ pub struct StreamingFileWriter<'a, W: Write + Seek> {
     filename: String,
     /// Offset of this entry's TAR header (for unsized size patching).
     header_start: u64,
+    /// Retained copy of the entry's header; the unsized path patches it
+    /// and rewrites it whole with a fresh checksum.
+    header: [u8; 512],
     /// Expected byte count when known in advance; `None` patches on finish.
     expected_size: Option<u64>,
     hasher: Sha256,
@@ -435,7 +416,8 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
     ///
     /// This pads the file to a 512-byte boundary and records
     /// the hash for the manifest. For unsized files it also seeks
-    /// back and patches the size field in the TAR header.
+    /// back and patches the size field in the TAR header, recomputing its
+    /// checksum.
     ///
     /// # Returns
     ///
@@ -444,7 +426,7 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
     /// # Errors
     ///
     /// Error if the wrong number of bytes were written.
-    pub fn finish(self) -> Result<u64> {
+    pub fn finish(mut self) -> Result<u64> {
         if let Some(expected) = self.expected_size {
             if self.bytes_written != expected {
                 return Err(Error::ova(format!(
@@ -453,19 +435,19 @@ impl<'a, W: Write + Seek> StreamingFileWriter<'a, W> {
                 )));
             }
         } else {
-            // Patch the placeholder size (offset 124: 11 octal digits + NUL)
-            let size_field_pos = self.header_start + 124;
+            // Patch the retained header (sizes above 8 GiB need GNU
+            // base-256) and rewrite it whole with a fresh checksum; a
+            // stale checksum makes TAR readers reject the entry.
+            patch_header_size(&mut self.header, self.bytes_written);
             self.ova_writer
                 .writer
-                .seek(SeekFrom::Start(size_field_pos))
+                .seek(SeekFrom::Start(self.header_start))
                 .map_err(|e| {
                     Error::ova(format!("failed to seek TAR header for patching: {}", e))
                 })?;
-            let mut size_field = format!("{:011o}", self.bytes_written).into_bytes();
-            size_field.push(0);
             self.ova_writer
                 .writer
-                .write_all(&size_field)
+                .write_all(&self.header)
                 .map_err(|e| Error::ova(format!("failed to patch TAR header size: {}", e)))?;
         }
 
@@ -708,6 +690,56 @@ mod tests {
         assert!(manifest.contains("SHA256(blob.bin)= "));
         assert!(manifest.contains(&compute_sha256(&content)));
         assert_eq!(data.len() % 512, 0);
+    }
+
+    #[test]
+    fn test_tar_size_encoding_boundaries() {
+        // Largest USTAR-octal size: 11 digits max = 8 GiB - 1
+        assert_eq!(&encode_tar_size(8_589_934_591), b"77777777777\0");
+        assert_eq!(&encode_tar_size(0), b"00000000000\0");
+        // One byte above the octal range switches to GNU base-256
+        let field = encode_tar_size(8_589_934_592);
+        assert_eq!(field[0], 0x80);
+        assert_eq!(&field[1..4], &[0, 0, 0]);
+        assert_eq!(&field[4..12], &8_589_934_592u64.to_be_bytes());
+    }
+
+    #[test]
+    fn test_patch_header_size_large_keeps_mtime_and_checksum() {
+        // Regression: sizes needing 12 octal digits used to overflow the
+        // 12-byte field, clobbering the mtime and leaving a stale checksum.
+        let size = 15_587_763_200u64;
+        let mut header = create_tar_header_with_mtime("RockyDev.vmdk", 0, 1_798_028_957);
+        patch_header_size(&mut header, size);
+        assert_eq!(header[124], 0x80);
+        assert_eq!(&header[128..136], &size.to_be_bytes());
+        assert_eq!(&header[136..147], b"15312737235");
+        assert_eq!(header[147], 0);
+        let mut work = header;
+        work[148..156].copy_from_slice(b"        ");
+        let sum: u32 = work.iter().map(|&b| b as u32).sum();
+        let stored =
+            u32::from_str_radix(std::str::from_utf8(&header[148..154]).unwrap(), 8).unwrap();
+        assert_eq!(stored, sum);
+    }
+
+    #[test]
+    fn test_ova_streaming_unsized_checksum_valid() {
+        let buffer = Cursor::new(Vec::new());
+        let mut ova_writer = OvaWriter::new(buffer).unwrap();
+        {
+            let mut stream_writer = ova_writer.add_file_streaming_unsized("blob.bin").unwrap();
+            stream_writer.write_all(&[0xABu8; 1000]).unwrap();
+            stream_writer.finish().unwrap();
+        }
+        let data = ova_writer.finish().unwrap().into_inner();
+        // Stored checksum matches the standard recomputation (this was
+        // stale before the fix, which made TAR readers reject the entry)
+        let mut work = data[..512].to_vec();
+        work[148..156].copy_from_slice(b"        ");
+        let sum: u32 = work.iter().map(|&b| b as u32).sum();
+        let stored = u32::from_str_radix(std::str::from_utf8(&data[148..154]).unwrap(), 8).unwrap();
+        assert_eq!(stored, sum);
     }
 
     #[test]

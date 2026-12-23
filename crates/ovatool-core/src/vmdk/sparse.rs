@@ -280,7 +280,7 @@ impl SparseVmdkReader {
     /// # Arguments
     ///
     /// * `chunk_size` - The size of each chunk in bytes.
-    pub fn chunks(&self, chunk_size: usize) -> SparseChunkIterator {
+    pub fn chunks(&self, chunk_size: usize) -> SparseChunkIterator<'_> {
         SparseChunkIterator::new(self, chunk_size)
     }
 
@@ -291,7 +291,7 @@ impl SparseVmdkReader {
     /// yields a final zero-padded grain.
     pub fn grains(&self) -> SparseGrainIterator<'_> {
         let grain_size = self.grain_size_bytes();
-        let total_grains = (self.capacity_bytes + grain_size - 1) / grain_size;
+        let total_grains = self.capacity_bytes.div_ceil(grain_size);
         SparseGrainIterator {
             reader: self,
             next_grain: 0,

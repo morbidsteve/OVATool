@@ -10,7 +10,7 @@ A fast, multithreaded Rust tool for exporting VMware Workstation VMs to OVA form
 
 VMware's OVFTool is notoriously slow when exporting large VMs, often leaving CPU, disk I/O, and RAM severely underutilized. OVATool solves this problem by:
 
-- **Parallel compression** - Uses a rayon thread pool to compress multiple chunks simultaneously, fully utilizing all available CPU cores
+- **Parallel compression** - Compresses multiple batches simultaneously on a bounded worker pipeline, fully utilizing all available CPU cores
 - **Bounded memory** - Streams disks grain-by-grain through a fixed-size pipeline window, so peak RAM stays constant regardless of VM size
 - **Pipelined architecture** - Overlaps reading, compression, and writing operations for maximum throughput
 - **StreamOptimized VMDK output** - Produces VMware-compatible compressed disk images
@@ -19,7 +19,7 @@ For a typical 8-core machine, OVATool achieves **4-5x faster exports** compared 
 
 ## Features
 
-- **Parallel Compression** - Rayon thread pool distributes compression work across all CPU cores
+- **Parallel Compression** - A bounded pipeline distributes compression work across all CPU cores
 - **Bounded Memory** - Disks stream grain-by-grain through a fixed-size pipeline window, so peak RAM stays constant no matter how large the VM is
 - **StreamOptimized VMDK Output** - VMware-compatible compressed disk format
 - **Progress Tracking** - Real-time progress bar with ETA and throughput statistics
@@ -121,7 +121,7 @@ Total disk size: 107.37 GB
 |------|-------------|---------|
 | `-o, --output <path>` | Output OVA file path | `<vm-name>.ova` |
 | `-c, --compression <level>` | Compression level: `fast`, `balanced`, `max` | `balanced` |
-| `-t, --threads <count>` | Number of worker threads (0 = auto-detect) | `0` (num_cpus) |
+| `-t, --threads <count>` | Number of worker threads (0 = auto-detect) | `0` (one worker per logical CPU) |
 | `--chunk-size <mb>` | Pipeline batch size in megabytes | `16` |
 | `-q, --quiet` | Suppress progress output | `false` |
 
@@ -156,7 +156,8 @@ Exporting a 100GB VM on an 8-core system:
 ### Input Formats
 
 - VMware Workstation Pro VMs (`.vmx` files)
-- Monolithic VMDK disks (flat or preallocated)
+- Monolithic VMDK disks (sparse, flat, or preallocated)
+- Split sparse VMDKs (twoGbMaxExtentSparse)
 
 ### Output Format
 
@@ -168,7 +169,7 @@ Exporting a 100GB VM on an 8-core system:
 
 ### Limitations
 
-- Split VMDKs are not currently supported
+- Split flat VMDKs (twoGbMaxExtentFlat) are not currently supported
 - Linked clones require the full chain to be present
 - Running VMs may produce inconsistent exports
 
@@ -246,8 +247,9 @@ RUST_LOG=debug cargo run -- export test.vmx -o test.ova
 
 - VMware for the VMDK and OVF specifications
 - The Rust community for excellent crates:
-  - [rayon](https://crates.io/crates/rayon) - Data parallelism
+  - [crossbeam-channel](https://crates.io/crates/crossbeam-channel) - Bounded pipeline channels
   - [flate2](https://crates.io/crates/flate2) - Deflate compression
-  - [memmap2](https://crates.io/crates/memmap2) - Memory-mapped I/O
+  - [memmap2](https://crates.io/crates/memmap2) - Memory-mapped VMDK reader
+  - [mimalloc](https://crates.io/crates/mimalloc) - Per-thread pooled allocator
   - [clap](https://crates.io/crates/clap) - CLI argument parsing
   - [indicatif](https://crates.io/crates/indicatif) - Progress bars

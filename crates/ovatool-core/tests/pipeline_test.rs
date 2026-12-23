@@ -201,3 +201,150 @@ fn test_error_handling() {
     let err_msg = result.unwrap_err().to_string();
     assert!(err_msg.contains("intentional test error"));
 }
+
+// =============================================================================
+// Streaming pipeline tests
+// =============================================================================
+
+#[test]
+fn test_stream_chunks_preserves_order() {
+    let pipeline = Pipeline::default();
+
+    let source = (0..200usize).map(|i| Ok(vec![i as u8; 8]));
+
+    let mut delivered = Vec::new();
+    pipeline
+        .stream_chunks(
+            source,
+            |_idx, chunk| Ok(chunk[0] as usize),
+            |idx, value| {
+                delivered.push((idx, value));
+                Ok(())
+            },
+        )
+        .expect("stream should succeed");
+
+    assert_eq!(delivered.len(), 200);
+    for (expected, &(idx, value)) in delivered.iter().enumerate() {
+        assert_eq!(idx, expected, "sink indices must arrive in source order");
+        assert_eq!(value, expected, "values must match their source position");
+    }
+}
+
+#[test]
+fn test_stream_chunks_bounds_in_flight_chunks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let workers = 2usize;
+    let config = PipelineConfig::new(1024, CompressionLevel::Balanced, workers);
+    let pipeline = Pipeline::new(config);
+
+    // The pipeline holds at most: the bounded work queue (workers + 2), one
+    // chunk per worker being processed, one chunk mid-send by the producer,
+    // plus results awaiting the sink at the same cap.
+    let window = workers + 2;
+    let max_allowed = 2 * window + 2 * workers + 3;
+
+    let total = 4000usize;
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let sunk = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let pulled_source = Arc::clone(&pulled);
+    let source = (0..total).map(move |i| {
+        pulled_source.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![i as u8; 16])
+    });
+
+    let pulled_worker = Arc::clone(&pulled);
+    let sunk_worker = Arc::clone(&sunk);
+    let max_worker = Arc::clone(&max_in_flight);
+
+    pipeline
+        .stream_chunks(
+            source,
+            move |_idx, chunk| {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                let in_flight =
+                    pulled_worker.load(Ordering::SeqCst) - sunk_worker.load(Ordering::SeqCst);
+                max_worker.fetch_max(in_flight, Ordering::SeqCst);
+                Ok(chunk.len())
+            },
+            |_idx, _len| {
+                sunk.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("stream should succeed");
+
+    assert_eq!(pulled.load(Ordering::SeqCst), total);
+    assert_eq!(sunk.load(Ordering::SeqCst), total);
+    let max = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        max <= max_allowed,
+        "unbounded accumulation: {} chunks in flight, expected at most {}",
+        max,
+        max_allowed
+    );
+}
+
+#[test]
+fn test_stream_chunks_propagates_processor_error() {
+    let pipeline = Pipeline::default();
+    let source = (0..10usize).map(|i| Ok(vec![i as u8; 4]));
+
+    let result: ovatool_core::Result<()> = pipeline.stream_chunks(
+        source,
+        |idx, _chunk| {
+            if idx == 3 {
+                Err(ovatool_core::Error::pipeline("processor failure"))
+            } else {
+                Ok(())
+            }
+        },
+        |_idx, _value: ()| Ok(()),
+    );
+
+    let err = result.expect_err("processor error should propagate");
+    assert!(err.to_string().contains("processor failure"));
+}
+
+#[test]
+fn test_stream_chunks_propagates_source_error() {
+    let pipeline = Pipeline::default();
+    let source = (0..10usize).map(|i| {
+        if i == 5 {
+            Err(ovatool_core::Error::pipeline("source failure"))
+        } else {
+            Ok(vec![i as u8; 4])
+        }
+    });
+
+    let result: ovatool_core::Result<()> =
+        pipeline.stream_chunks(source, |_idx, _chunk| Ok(()), |_idx, _value: ()| Ok(()));
+
+    let err = result.expect_err("source error should propagate");
+    assert!(err.to_string().contains("source failure"));
+}
+
+#[test]
+fn test_stream_chunks_propagates_sink_error() {
+    let pipeline = Pipeline::default();
+    let source = (0..10usize).map(|i| Ok(vec![i as u8; 4]));
+
+    let result: ovatool_core::Result<()> = pipeline.stream_chunks(
+        source,
+        |_idx, _chunk| Ok(()),
+        |idx, _value: ()| {
+            if idx == 2 {
+                Err(ovatool_core::Error::pipeline("sink failure"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+
+    let err = result.expect_err("sink error should propagate");
+    assert!(err.to_string().contains("sink failure"));
+}

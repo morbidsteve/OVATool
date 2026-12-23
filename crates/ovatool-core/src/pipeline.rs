@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use rayon::prelude::*;
 
@@ -268,6 +269,165 @@ impl Pipeline {
         match &self.thread_pool {
             Some(pool) => pool.install(|| process_indexed(chunks)),
             None => process_indexed(chunks),
+        }
+    }
+
+    /// Returns the resolved worker count for streaming operations.
+    fn worker_count(&self) -> usize {
+        if self.config.num_threads > 0 {
+            self.config.num_threads
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        }
+    }
+
+    /// Process a lazy stream of chunks in parallel, feeding results to a sink
+    /// in input order.
+    ///
+    /// Unlike [`Pipeline::process`], chunks are pulled from `source` lazily and
+    /// only a bounded window of work (worker count + 2 chunks) is in flight at
+    /// any time, so memory stays constant regardless of stream length. The
+    /// sink runs on the calling thread and sees results in source order.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - Lazy iterator of chunks (e.g. reading a disk a chunk at a time)
+    /// * `processor` - Function to process each chunk, receives (index, chunk)
+    /// * `sink` - Receives (index, result) in input order
+    ///
+    /// # Errors
+    ///
+    /// The first error from the source, the processor, or the sink cancels the
+    /// stream and is returned after all worker threads have exited.
+    pub fn stream_chunks<I, C, F, T, S>(&self, source: I, processor: F, mut sink: S) -> Result<()>
+    where
+        I: Iterator<Item = Result<C>> + Send,
+        C: Send,
+        F: Fn(usize, C) -> Result<T> + Send + Sync,
+        T: Send,
+        S: FnMut(usize, T) -> Result<()>,
+    {
+        let workers = self.worker_count().max(1);
+        let window = workers + 2;
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<(usize, C)>(window);
+        let (result_tx, result_rx) = crossbeam_channel::unbounded::<(usize, Result<T>)>();
+        let (abort_tx, abort_rx) = crossbeam_channel::bounded::<()>(1);
+
+        let mut first_error: Option<Error> = None;
+
+        thread::scope(|scope| {
+            // Producer: pulls from the source and feeds the bounded queue. The
+            // select lets it abort when the sink hits an error, so it cannot
+            // deadlock on a full queue that nobody will drain.
+            let producer = scope.spawn(move || -> Option<Error> {
+                for (idx, chunk) in source.enumerate() {
+                    let chunk = match chunk {
+                        Ok(chunk) => chunk,
+                        Err(e) => return Some(e),
+                    };
+                    crossbeam_channel::select! {
+                        send(work_tx, (idx, chunk)) -> res => {
+                            if res.is_err() {
+                                // All workers are gone; stop feeding the queue.
+                                return None;
+                            }
+                        }
+                        recv(abort_rx) -> _abort => {
+                            // Cancelled downstream.
+                            return None;
+                        }
+                    }
+                }
+                None
+            });
+
+            let work_rx_ref = &work_rx;
+            let processor_ref = &processor;
+            let mut worker_handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let tx = result_tx.clone();
+                let handle = scope.spawn(move || {
+                    while let Ok((idx, chunk)) = work_rx_ref.recv() {
+                        match processor_ref(idx, chunk) {
+                            Ok(result) => {
+                                if tx.send((idx, Ok(result))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send((idx, Err(e)));
+                                break;
+                            }
+                        }
+                    }
+                });
+                worker_handles.push(handle);
+            }
+
+            // Only the per-worker clones own senders now; dropping ours lets
+            // the result channel close once the workers finish.
+            drop(result_tx);
+
+            // Sink: reorder and deliver results in input order on this thread.
+            let mut next_index = 0usize;
+            let mut reorder: BTreeMap<usize, Result<T>> = BTreeMap::new();
+            let mut cancelled = false;
+
+            for (idx, result) in result_rx {
+                reorder.insert(idx, result);
+                while let Some(result) = reorder.remove(&next_index) {
+                    match result {
+                        Ok(value) => {
+                            if let Err(e) = sink(next_index, value) {
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                                cancelled = true;
+                            }
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                            cancelled = true;
+                        }
+                    }
+                    if cancelled {
+                        break;
+                    }
+                    next_index += 1;
+                }
+                if cancelled {
+                    break;
+                }
+            }
+
+            // Cancel the producer if the sink or a worker failed first.
+            if cancelled {
+                let _ = abort_tx.send(());
+            }
+            drop(abort_tx);
+
+            if let Some(e) = producer
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            for handle in worker_handles {
+                if let Err(p) = handle.join() {
+                    std::panic::resume_unwind(p);
+                }
+            }
+        });
+
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }

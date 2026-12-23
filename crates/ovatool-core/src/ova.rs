@@ -756,7 +756,7 @@ mod tests {
             let size = u64::from_str_radix(size_str.trim_matches('\0').trim(), 8).ok()?;
 
             // Move to next header (header + content + padding)
-            let content_blocks = (size + 511) / 512;
+            let content_blocks = size.div_ceil(512);
             pos += 512 + (content_blocks * 512) as usize;
         }
         None

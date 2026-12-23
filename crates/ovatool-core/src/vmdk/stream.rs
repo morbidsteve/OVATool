@@ -176,7 +176,7 @@ impl SparseExtentHeader {
             gd_offset: GD_AT_END,
             overhead: 0,
             unclean_shutdown: 0,
-            newline_chars: [b'\n', b' ', b'\r', b'\n'],
+            newline_chars: *b"\n \r\n",
             compress_algorithm: COMPRESS_ALGORITHM_DEFLATE,
         }
     }
@@ -400,8 +400,8 @@ impl<W: Write> StreamVmdkWriter<W> {
     /// The underlying writer on success.
     pub fn finish(mut self) -> Result<W> {
         // Calculate number of grain tables needed
-        let total_grains = (self.header.capacity + self.header.grain_size - 1) / self.header.grain_size;
-        let num_gts = (total_grains + GT_ENTRIES_PER_GT as u64 - 1) / GT_ENTRIES_PER_GT as u64;
+        let total_grains = self.header.capacity.div_ceil(self.header.grain_size);
+        let num_gts = total_grains.div_ceil(GT_ENTRIES_PER_GT as u64);
 
         // Write grain tables
         let mut gt_offsets: Vec<u64> = Vec::with_capacity(num_gts as usize);
@@ -426,7 +426,7 @@ impl<W: Write> StreamVmdkWriter<W> {
             }
 
             // Write grain table marker
-            let gt_size_sectors = (GT_ENTRIES_PER_GT * 4 + SECTOR_SIZE as u32 - 1) / SECTOR_SIZE as u32;
+            let gt_size_sectors = (GT_ENTRIES_PER_GT * 4).div_ceil(SECTOR_SIZE as u32);
             let gt_marker = Marker::new(MarkerType::GrainTable, gt_size_sectors as u64);
             self.writer
                 .write_all(&gt_marker.to_bytes())
@@ -455,7 +455,7 @@ impl<W: Write> StreamVmdkWriter<W> {
         }
 
         // Write grain directory marker
-        let gd_size_sectors = (num_gts * 4 + SECTOR_SIZE - 1) / SECTOR_SIZE;
+        let gd_size_sectors = (num_gts * 4).div_ceil(SECTOR_SIZE);
         let gd_marker = Marker::new(MarkerType::GrainDirectory, gd_size_sectors);
         self.writer
             .write_all(&gd_marker.to_bytes())
@@ -554,8 +554,7 @@ mod tests {
         assert_eq!(num_sectors, 4);
 
         // Check marker_type
-        let marker_type =
-            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let marker_type = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         assert_eq!(marker_type, MarkerType::GrainTable as u32);
     }
 

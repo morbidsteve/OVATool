@@ -212,8 +212,8 @@ pub fn get_vm_info(vmx_path: &Path) -> Result<VmInfo> {
                 (sparse_reader.capacity(), "monolithicSparse".to_string())
             } else {
                 // Text descriptor
-                let content = fs::read_to_string(&vmdk_path)
-                    .map_err(|e| Error::io(e, &vmdk_path))?;
+                let content =
+                    fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
                 let descriptor = parse_descriptor(&content)?;
                 (descriptor.disk_size_bytes(), descriptor.create_type.clone())
             }
@@ -222,8 +222,7 @@ pub fn get_vm_info(vmx_path: &Path) -> Result<VmInfo> {
             let flat_name = disk_config.file_name.replace(".vmdk", "-flat.vmdk");
             let flat_path = vmx_dir.join(&flat_name);
             if flat_path.exists() {
-                let metadata = fs::metadata(&flat_path)
-                    .map_err(|e| Error::io(e, &flat_path))?;
+                let metadata = fs::metadata(&flat_path).map_err(|e| Error::io(e, &flat_path))?;
                 (metadata.len(), "monolithicFlat".to_string())
             } else {
                 (0, "unknown".to_string())
@@ -314,17 +313,13 @@ pub fn export_vm(
     report_progress(progress.clone());
 
     // Create the pipeline for parallel compression
-    let pipeline_config = PipelineConfig::new(
-        options.chunk_size,
-        options.compression,
-        options.num_threads,
-    );
+    let pipeline_config =
+        PipelineConfig::new(options.chunk_size, options.compression, options.num_threads);
     let pipeline = Pipeline::new(pipeline_config);
     let compression_level = pipeline.compression_level();
 
     // Create output file and OVA writer
-    let output_file = File::create(output_path)
-        .map_err(|e| Error::io(e, output_path))?;
+    let output_file = File::create(output_path).map_err(|e| Error::io(e, output_path))?;
     let mut ova_writer = OvaWriter::new(output_file)?;
 
     // Process each disk, streaming grains into the OVA as they compress
@@ -356,8 +351,8 @@ pub fn export_vm(
             DiskType::MonolithicSparse(vmdk_path.clone(), capacity)
         } else {
             // Text descriptor - parse it to find the data file(s)
-            let descriptor_content = fs::read_to_string(&vmdk_path)
-                .map_err(|e| Error::io(e, &vmdk_path))?;
+            let descriptor_content =
+                fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
             let descriptor = parse_descriptor(&descriptor_content)?;
             let capacity = descriptor.disk_size_bytes();
 
@@ -729,21 +724,29 @@ fn calculate_total_disk_size(config: &VmxConfig, vmx_dir: &Path) -> Result<u64> 
                 total += sparse_reader.capacity();
             } else {
                 // Text descriptor
-                let content = fs::read_to_string(&vmdk_path)
-                    .map_err(|e| Error::io(e, &vmdk_path))?;
+                let content =
+                    fs::read_to_string(&vmdk_path).map_err(|e| Error::io(e, &vmdk_path))?;
                 let descriptor = parse_descriptor(&content)?;
 
                 // Try flat extent first
-                if let Some(flat_extent) = descriptor.extents.iter().find(|e| e.extent_type == ExtentType::Flat) {
+                if let Some(flat_extent) = descriptor
+                    .extents
+                    .iter()
+                    .find(|e| e.extent_type == ExtentType::Flat)
+                {
                     let flat_path = vmx_dir.join(&flat_extent.filename);
                     if flat_path.exists() {
-                        let metadata = fs::metadata(&flat_path)
-                            .map_err(|e| Error::io(e, &flat_path))?;
+                        let metadata =
+                            fs::metadata(&flat_path).map_err(|e| Error::io(e, &flat_path))?;
                         total += metadata.len();
                     }
                 } else {
                     // Try sparse extents (split sparse VMDK)
-                    for extent in descriptor.extents.iter().filter(|e| e.extent_type == ExtentType::Sparse) {
+                    for extent in descriptor
+                        .extents
+                        .iter()
+                        .filter(|e| e.extent_type == ExtentType::Sparse)
+                    {
                         let extent_path = vmx_dir.join(&extent.filename);
                         if extent_path.exists() {
                             let metadata = fs::metadata(&extent_path)

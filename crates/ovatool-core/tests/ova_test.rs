@@ -1,8 +1,6 @@
 //! Integration tests for OVA TAR writer with SHA256 manifest.
 
-use ovatool_core::ova::{
-    compute_sha256, create_tar_header_with_mtime, OvaWriter, Sha256Writer,
-};
+use ovatool_core::ova::{compute_sha256, create_tar_header_with_mtime, OvaWriter, Sha256Writer};
 use std::io::{Cursor, Write};
 
 #[test]
@@ -258,7 +256,7 @@ fn extract_tar_filenames(data: &[u8]) -> Vec<String> {
         // Parse size and skip to next header
         if let Ok(size_str) = std::str::from_utf8(&data[pos + 124..pos + 135]) {
             if let Ok(size) = u64::from_str_radix(size_str.trim_matches('\0').trim(), 8) {
-                let content_blocks = (size + 511) / 512;
+                let content_blocks = size.div_ceil(512);
                 pos += 512 + (content_blocks * 512) as usize;
                 continue;
             }
@@ -292,7 +290,7 @@ fn extract_file_content(data: &[u8], filename: &str) -> Option<Vec<u8>> {
             return Some(data[content_start..content_end].to_vec());
         }
 
-        let content_blocks = (size + 511) / 512;
+        let content_blocks = size.div_ceil(512);
         pos += 512 + (content_blocks * 512) as usize;
     }
 

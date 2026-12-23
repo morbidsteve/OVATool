@@ -398,11 +398,7 @@ fn test_ova_tar_format_compliance() {
     let contents = std::fs::read(&output_path).unwrap();
 
     // TAR file must be a multiple of 512 bytes
-    assert_eq!(
-        contents.len() % 512,
-        0,
-        "OVA size is not 512-byte aligned"
-    );
+    assert_eq!(contents.len() % 512, 0, "OVA size is not 512-byte aligned");
 
     // Must end with two zero blocks (1024 bytes)
     let end_blocks = &contents[contents.len() - 1024..];
@@ -412,11 +408,7 @@ fn test_ova_tar_format_compliance() {
     );
 
     // Verify USTAR format in first header
-    assert_eq!(
-        &contents[257..263],
-        b"ustar\0",
-        "OVA not in USTAR format"
-    );
+    assert_eq!(&contents[257..263], b"ustar\0", "OVA not in USTAR format");
 
     // Cleanup
     let _ = std::fs::remove_file(&output_path);
@@ -442,8 +434,14 @@ fn test_get_vm_info() {
 
     // Verify disk info
     for disk in &info.disks {
-        assert!(!disk.filename.is_empty(), "Disk filename should not be empty");
-        assert!(!disk.create_type.is_empty(), "Disk create_type should not be empty");
+        assert!(
+            !disk.filename.is_empty(),
+            "Disk filename should not be empty"
+        );
+        assert!(
+            !disk.create_type.is_empty(),
+            "Disk create_type should not be empty"
+        );
     }
 }
 
@@ -492,7 +490,10 @@ fn test_get_vm_info_nonexistent_vmx() {
     let vmx_path = Path::new("/nonexistent/path/to/vm.vmx");
     let result = get_vm_info(vmx_path);
 
-    assert!(result.is_err(), "get_vm_info should fail for nonexistent VMX");
+    assert!(
+        result.is_err(),
+        "get_vm_info should fail for nonexistent VMX"
+    );
 }
 
 // =============================================================================
@@ -599,7 +600,7 @@ fn extract_tar_filenames(data: &[u8]) -> Vec<String> {
         // Parse size and skip to next header
         if let Ok(size_str) = std::str::from_utf8(&data[pos + 124..pos + 135]) {
             if let Ok(size) = u64::from_str_radix(size_str.trim_matches('\0').trim(), 8) {
-                let content_blocks = (size + 511) / 512;
+                let content_blocks = size.div_ceil(512);
                 pos += 512 + (content_blocks * 512) as usize;
                 continue;
             }
@@ -638,7 +639,7 @@ fn extract_file_from_tar(data: &[u8], filename: &str) -> Option<Vec<u8>> {
         }
 
         // Move to next header
-        let content_blocks = (size + 511) / 512;
+        let content_blocks = size.div_ceil(512);
         pos += 512 + (content_blocks * 512) as usize;
     }
 
@@ -850,7 +851,11 @@ fn verify_stream_optimized_grains(vmdk: &[u8], capacity_bytes: u64, grain_size: 
                 .read_exact(&mut grain_data)
                 .expect("grain must decompress to full grain size");
             pattern(grain_index, &mut expected);
-            assert_eq!(grain_data, expected, "grain {} content mismatch", grain_index);
+            assert_eq!(
+                grain_data, expected,
+                "grain {} content mismatch",
+                grain_index
+            );
         }
     }
 }

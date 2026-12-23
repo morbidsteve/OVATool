@@ -13,8 +13,6 @@ use super::stream::{SECTOR_SIZE, VMDK_MAGIC};
 use super::READ_BUFFER_SIZE;
 
 /// Flags in sparse VMDK header.
-const FLAG_VALID_NEWLINE: u32 = 1 << 0;
-const FLAG_REDUNDANT_GRAIN_TABLE: u32 = 1 << 1;
 const FLAG_COMPRESSED: u32 = 1 << 16;
 const FLAG_MARKERS: u32 = 1 << 17;
 
@@ -42,8 +40,6 @@ struct SparseHeader {
     flags: u32,
     capacity: u64,
     grain_size: u64,
-    descriptor_offset: u64,
-    descriptor_size: u64,
     num_gtes_per_gt: u32,
     gd_offset: u64,
 }
@@ -71,12 +67,7 @@ impl SparseHeader {
         let grain_size = u64::from_le_bytes([
             data[20], data[21], data[22], data[23], data[24], data[25], data[26], data[27],
         ]);
-        let descriptor_offset = u64::from_le_bytes([
-            data[28], data[29], data[30], data[31], data[32], data[33], data[34], data[35],
-        ]);
-        let descriptor_size = u64::from_le_bytes([
-            data[36], data[37], data[38], data[39], data[40], data[41], data[42], data[43],
-        ]);
+        // Offsets 28-43: descriptorOffset and descriptorSize, unused for grain access
         let num_gtes_per_gt = u32::from_le_bytes([data[44], data[45], data[46], data[47]]);
         // Skip rgdOffset at 48-55
         let gd_offset = u64::from_le_bytes([
@@ -88,8 +79,6 @@ impl SparseHeader {
             flags,
             capacity,
             grain_size,
-            descriptor_offset,
-            descriptor_size,
             num_gtes_per_gt,
             gd_offset,
         })
@@ -107,8 +96,8 @@ impl SparseHeader {
 
     /// Calculate the number of grain directory entries.
     fn num_gd_entries(&self) -> u64 {
-        let grains_total = (self.capacity + self.grain_size - 1) / self.grain_size;
-        (grains_total + self.num_gtes_per_gt as u64 - 1) / self.num_gtes_per_gt as u64
+        let grains_total = self.capacity.div_ceil(self.grain_size);
+        grains_total.div_ceil(self.num_gtes_per_gt as u64)
     }
 }
 

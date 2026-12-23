@@ -39,7 +39,7 @@ pub struct PipelineConfig {
     pub chunk_size: usize,
     /// Compression level for output.
     pub compression_level: CompressionLevel,
-    /// Number of threads to use. 0 means use rayon's default (usually number of CPUs).
+    /// Number of worker threads to use. 0 means auto-detect (number of CPUs).
     pub num_threads: usize,
 }
 
@@ -48,7 +48,7 @@ impl Default for PipelineConfig {
         Self {
             chunk_size: 1024 * 1024, // 1 MB default
             compression_level: CompressionLevel::default(),
-            num_threads: 0, // Use rayon's default
+            num_threads: 0, // Auto-detect
         }
     }
 }

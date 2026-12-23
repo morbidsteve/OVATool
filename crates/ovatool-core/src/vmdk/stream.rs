@@ -11,8 +11,8 @@
 //! - Footer with actual grain directory offset
 
 use crate::error::{Error, Result};
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, Status};
+use std::cell::RefCell;
 use std::io::Write;
 
 /// VMDK magic number ("VMDK" as little-endian u32).
@@ -249,7 +249,30 @@ impl SparseExtentHeader {
     }
 }
 
+/// Reusable per-thread deflate compressor state for grain compression.
+struct GrainCompressor {
+    level: u32,
+    compress: Compress,
+    scratch: Vec<u8>,
+}
+
+thread_local! {
+    /// One compressor per worker thread; pipeline workers are long-lived, so
+    /// the state survives every grain of an export run.
+    static GRAIN_COMPRESSOR: RefCell<GrainCompressor> = RefCell::new(GrainCompressor {
+        level: 0,
+        // Raw deflate (no zlib header); output stays byte-identical to the
+        // previous DeflateEncoder-based implementation.
+        compress: Compress::new(Compression::new(0), false),
+        scratch: Vec::new(),
+    });
+}
+
 /// Compresses grain data using DEFLATE.
+///
+/// Deflate state is reused per thread: later calls reset the existing
+/// compressor instead of rebuilding it, removing per-grain allocator and
+/// hash-table churn from the export hot path.
 ///
 /// # Arguments
 ///
@@ -260,13 +283,37 @@ impl SparseExtentHeader {
 ///
 /// The compressed data as a `Vec<u8>`.
 pub fn compress_grain(data: &[u8], level: u32) -> Result<Vec<u8>> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
-    encoder
-        .write_all(data)
-        .map_err(|e| Error::vmdk(format!("Failed to compress grain: {}", e)))?;
-    encoder
-        .finish()
-        .map_err(|e| Error::vmdk(format!("Failed to finish compression: {}", e)))
+    GRAIN_COMPRESSOR.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.level != level {
+            state.compress = Compress::new(Compression::new(level), false);
+            state.level = level;
+        } else {
+            // The previous grain's stream ended; reset starts the next one
+            // at the same level without reallocating.
+            state.compress.reset();
+        }
+        let GrainCompressor {
+            compress, scratch, ..
+        } = &mut *state;
+        // Worst-case deflate growth is stored-block overhead (5 bytes per
+        // 16 KB of input plus stream header/trailer); the retry loop below
+        // covers any residual shortfall.
+        scratch.clear();
+        scratch.reserve(data.len() + 64);
+        loop {
+            let status = compress
+                .compress_vec(data, scratch, FlushCompress::Finish)
+                .map_err(|e| Error::vmdk(format!("Failed to compress grain: {}", e)))?;
+            if status == Status::StreamEnd {
+                return Ok(scratch.clone());
+            }
+            // Output capacity exhausted: grow for the remaining input and
+            // continue the stream from where it stopped.
+            let remaining = data.len() - compress.total_in() as usize;
+            scratch.reserve(remaining + 64);
+        }
+    })
 }
 
 /// A writer for creating streamOptimized VMDK files.
@@ -581,6 +628,38 @@ mod tests {
         let compressed = compress_grain(&data, 6).unwrap();
         assert!(!compressed.is_empty());
         assert!(compressed.len() < data.len());
+    }
+
+    #[test]
+    fn test_compress_grain_reused_state_matches_fresh_encoder() {
+        use flate2::write::DeflateEncoder;
+
+        let a = vec![0x5Au8; 64 * 1024];
+        let b: Vec<u8> = (0..64 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
+
+        // Warm the thread-local state, then compress through the reuse path.
+        let _ = compress_grain(&a, 6).unwrap();
+        let reused = compress_grain(&b, 6).unwrap();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        encoder.write_all(&b).unwrap();
+        let fresh = encoder.finish().unwrap();
+        assert_eq!(reused, fresh);
+    }
+
+    #[test]
+    fn test_compress_grain_level_change_matches_fresh_encoder() {
+        use flate2::write::DeflateEncoder;
+
+        let data = vec![0u8; 64 * 1024];
+        // Warm at level 1, then switch levels on the same thread state.
+        let _ = compress_grain(&data, 1).unwrap();
+        let reused = compress_grain(&data, 9).unwrap();
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(9));
+        encoder.write_all(&data).unwrap();
+        let fresh = encoder.finish().unwrap();
+        assert_eq!(reused, fresh);
     }
 
     #[test]

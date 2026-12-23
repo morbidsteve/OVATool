@@ -129,15 +129,13 @@ fn test_parse_hw_version() {
 
 #[test]
 fn test_parse_split_sparse_create_type() {
-    let descriptor =
-        parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
+    let descriptor = parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
     assert_eq!(descriptor.create_type, "twoGbMaxExtentSparse");
 }
 
 #[test]
 fn test_parse_split_sparse_extents() {
-    let descriptor =
-        parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
+    let descriptor = parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
 
     assert_eq!(descriptor.extents.len(), 4);
 
@@ -159,8 +157,7 @@ fn test_parse_split_sparse_extents() {
 
 #[test]
 fn test_split_sparse_total_size() {
-    let descriptor =
-        parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
+    let descriptor = parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
 
     // 3 * 4194304 + 2097152 = 14680064 sectors
     let expected_sectors = 4194304u64 * 3 + 2097152;
@@ -172,8 +169,7 @@ fn test_split_sparse_total_size() {
 
 #[test]
 fn test_split_sparse_has_no_flat_extents() {
-    let descriptor =
-        parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
+    let descriptor = parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
 
     let flat_extents: Vec<_> = descriptor
         .extents
@@ -181,13 +177,15 @@ fn test_split_sparse_has_no_flat_extents() {
         .filter(|e| e.extent_type == ExtentType::Flat)
         .collect();
 
-    assert!(flat_extents.is_empty(), "Split sparse should have no flat extents");
+    assert!(
+        flat_extents.is_empty(),
+        "Split sparse should have no flat extents"
+    );
 }
 
 #[test]
 fn test_split_sparse_all_extents_are_sparse() {
-    let descriptor =
-        parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
+    let descriptor = parse_descriptor(SPLIT_SPARSE_DESCRIPTOR).expect("Failed to parse descriptor");
 
     for extent in &descriptor.extents {
         assert_eq!(extent.extent_type, ExtentType::Sparse);

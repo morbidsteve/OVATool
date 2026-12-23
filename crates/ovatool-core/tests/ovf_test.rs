@@ -215,10 +215,7 @@ fn test_ovf_references_section() {
         ovf.contains("ovf:References"),
         "OVF should contain References section"
     );
-    assert!(
-        ovf.contains("ovf:File"),
-        "OVF should contain File element"
-    );
+    assert!(ovf.contains("ovf:File"), "OVF should contain File element");
     assert!(
         ovf.contains("ovf:href=\"TestVM.vmdk\""),
         "OVF should contain file href"
@@ -371,18 +368,9 @@ fn test_ovf_special_characters_escaped() {
     let ovf = builder.build(&disks).expect("Failed to build OVF");
 
     // Verify XML special characters are escaped in Name element
-    assert!(
-        ovf.contains("&lt;"),
-        "OVF should escape < character"
-    );
-    assert!(
-        ovf.contains("&gt;"),
-        "OVF should escape > character"
-    );
-    assert!(
-        ovf.contains("&amp;"),
-        "OVF should escape & character"
-    );
+    assert!(ovf.contains("&lt;"), "OVF should escape < character");
+    assert!(ovf.contains("&gt;"), "OVF should escape > character");
+    assert!(ovf.contains("&amp;"), "OVF should escape & character");
 }
 
 #[test]

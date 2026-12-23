@@ -19,8 +19,8 @@
 //! ```
 
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::Path;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::ova::OvaWriter;
@@ -28,7 +28,7 @@ use crate::ovf::{DiskInfo, OvfBuilder};
 use crate::pipeline::{CompressionLevel, Pipeline, PipelineConfig};
 use crate::vmdk::{
     compress_grain, is_sparse_vmdk, parse_descriptor, Extent, ExtentType, SparseVmdkReader,
-    StreamVmdkWriter, VmdkReader, DEFAULT_GRAIN_SIZE, SECTOR_SIZE,
+    StreamVmdkWriter, DEFAULT_GRAIN_SIZE, READ_BUFFER_SIZE, SECTOR_SIZE,
 };
 use crate::vmx::{parse_vmx, VmxConfig};
 
@@ -542,6 +542,49 @@ impl<I: Iterator<Item = Result<Vec<u8>>>> Iterator for GrainBatcher<I> {
     }
 }
 
+/// Reads a flat extent file as a lazy stream of grain-sized chunks.
+///
+/// Uses bounded buffered reads instead of a memory map: touched pages of a
+/// mapped view stay resident in the process working set until trimmed, so
+/// reading a large disk through one balloons physical memory. Buffered reads
+/// leave paging to the OS cache manager and keep the process footprint flat.
+struct FlatGrainReader {
+    file: BufReader<File>,
+    path: PathBuf,
+    remaining: u64,
+    grain_size: usize,
+}
+
+impl FlatGrainReader {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| Error::io(e, path))?;
+        let size = file.metadata().map_err(|e| Error::io(e, path))?.len();
+        Ok(Self {
+            file: BufReader::with_capacity(READ_BUFFER_SIZE, file),
+            path: path.to_path_buf(),
+            remaining: size,
+            grain_size: OUTPUT_GRAIN_SIZE as usize,
+        })
+    }
+}
+
+impl Iterator for FlatGrainReader {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let len = self.remaining.min(self.grain_size as u64) as usize;
+        let mut grain = vec![0u8; len];
+        if let Err(e) = self.file.read_exact(&mut grain) {
+            return Some(Err(Error::io(e, &self.path)));
+        }
+        self.remaining -= len as u64;
+        Some(Ok(grain))
+    }
+}
+
 /// Runs the bounded parallel compression pipeline over grain batches and
 /// writes compressed grains to the streamOptimized VMDK writer in order.
 fn run_grain_stream<I, S>(
@@ -609,8 +652,7 @@ fn stream_flat_disk<S: Write>(
     progress: &mut ExportProgress,
     progress_callback: &Option<ProgressCallback>,
 ) -> Result<()> {
-    let reader = VmdkReader::open(flat_path)?;
-    let grains = reader.chunks(OUTPUT_GRAIN_SIZE as usize);
+    let grains = FlatGrainReader::open(flat_path)?;
     run_grain_stream(
         grains,
         writer,
